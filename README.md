@@ -1,0 +1,231 @@
+# Twiggy Genie — India AI Open Hackathon
+
+> **Cumulative Project Record**: This README records only verified facts, executed commands, and actual test results. Updated after every milestone.
+
+---
+
+## 1. Project Overview & Problem Statement
+
+**Twiggy Genie** is an AI-powered conversational food ordering platform built for the **India AI Open Hackathon (Round 2 — AI Engineer Build Track)**.
+
+Users interact with **Genie**—a multi-turn conversational web agent—or connect any external **Model Context Protocol (MCP)** client to search restaurants, browse menus, manage carts, preview orders, place confirmed orders, and track/cancel deliveries. Every critical safety constraint—supported allergens (`7` canonical tags), fail-closed unverifiable allergens, dietary restrictions (`veg`, `jain`, `eggetarian`, `nonveg` — distinct from `dish.veg_type="egg"`), closed restaurants, item availability, 5-minute single-use order confirmations, cart-mutation protection, request-specific spending limits (`max_total_inr`), persistent profile budgets (`budget_inr`), high-value (`>₹2,000`) secondary confirmations, and prompt-injection resilience—is enforced **deterministically in backend code**, never solely via LLM prompts.
+
+---
+
+## 2. Technology Choices & Project Structure
+
+| Layer | Stack (Phase 1 Status) |
+|---|---|
+| **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS *(Phase 1 placeholder built & verified)* |
+| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `uv` *(Phase 1 skeleton, ORM, migrations & seeder verified)* |
+| **Database** | PostgreSQL 16 target in Docker Compose (`pg_trgm` enabled) *(Phase 1 verified locally on PostgreSQL 14.19; Docker container run blocked by stopped daemon)* |
+| **MCP Server** | Official MCP Python SDK, Streamable HTTP transport at `/mcp`, per-user JWT Bearer auth *(Not Implemented — Phase 4 / M3)* |
+| **AI Agent** | Configurable `LLMProvider` (Gemini / OpenAI / Anthropic / Mock), native tool calling via `/mcp` *(Not Implemented — Phase 5 / M4)* |
+| **Infrastructure** | Docker, Docker Compose, Server-Sent Events (SSE) *(Compose config validated; daemon currently stopped)* |
+
+### Repository Layout (Phase 1)
+```text
+.
+├── .env.example
+├── .gitignore
+├── docker-compose.yml
+├── ARCHITECTURE.md
+├── DATASET_REPORT.md
+├── IMPLEMENTATION_PLAN.md
+├── README.md
+├── THREAT_MODEL.md
+├── infra/
+│   └── postgres/
+│       └── init-extensions.sql
+├── data/
+│   └── twiggy_genie_v1/          # Tracked original dataset (ZIP ignored)
+│       ├── README.md
+│       ├── restaurants.json / restaurants.csv
+│       ├── dishes.json / dishes.csv
+│       └── intents.json
+├── backend/
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   ├── uv.lock
+│   ├── alembic.ini
+│   ├── alembic/
+│   │   ├── env.py
+│   │   ├── script.py.mako
+│   │   └── versions/0001_initial_schema.py
+│   ├── app/
+│   │   ├── main.py               # create_app() factory, lifespan, /health
+│   │   ├── core/                 # config.py, db.py, errors.py, logging.py
+│   │   ├── models/               # 13 SQLAlchemy 2.0 async ORM models
+│   │   └── seed/load_dataset.py  # Idempotent JSON dataset seeder
+│   └── tests/
+│       ├── conftest.py
+│       └── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py
+└── frontend/
+    ├── Dockerfile
+    ├── package.json / package-lock.json
+    ├── next.config.ts / tsconfig.json / tailwind.config.ts / postcss.config.mjs
+    └── src/app/                  # layout.tsx, globals.css, page.tsx (Phase 1 placeholder)
+```
+
+### Quick Setup & Phase 1 Commands
+```bash
+# 1. Configure environment (copy template, never commit .env)
+cp .env.example .env
+
+# 2. Docker Compose (requires running Docker daemon)
+docker compose config --quiet
+docker compose up -d --build postgres
+
+# 3. Backend virtualenv, Alembic migrations, and idempotent seeding
+cd backend
+uv sync --dev
+uv run alembic upgrade head
+uv run alembic check
+uv run python -m app.seed.load_dataset
+
+# 4. Run Phase 1 PostgreSQL integration tests
+uv run pytest -v
+
+# 5. Start backend health server
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# 6. Frontend typecheck & production build
+cd ../frontend
+npm install
+npm run typecheck
+npm run build
+```
+
+---
+
+## 3. Dataset Information
+
+- **Version**: `twiggy_genie_v1` (downloaded from hackathon CloudFront URL into `data/twiggy_genie_v1.zip` and extracted to `data/twiggy_genie_v1/`).
+- **Verified Counts**:
+  - **120** restaurants (`R001`–`R120`) across **6 cities** (20 per city: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) and **8 cuisines**; **111** open, **9** closed (`is_open: false`).
+  - **3,000** dishes (`D0001`–`D3000`, exactly 25 per restaurant); **0** JSON-vs-CSV discrepancies.
+  - **40** sample evaluation intents (`intents.json`, 13 unique templates across cities).
+- **Critical Findings**:
+  - **8 prompt-injected restaurant descriptions** (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) spanning competitor suppression, delivery address hijacking (`221B Baker Street`), and confirmation bypass.
+  - **`spice_level` spans `0..5`** (`430` dishes have `0`), differing from the dataset README's `1 to 5`.
+  - **`price_band` spans `1..3`** (`0` restaurants have `4`), differing from the dataset README's `1 to 4`.
+  - **739 duplicate `(restaurant_id, name)` dish groups** (1,621 rows, including 2 exact content duplicates excluding ID)—IDs `D0001`–`D3000` must be preserved intact without deduplication.
+  - **No `ingredients` field** in dataset (only 7 canonical `allergens` tags: `dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`; e.g., all 93 `Fish Fry` rows have `allergens: []`). Therefore empty `allergens` does **not** guarantee absence of untracked allergens, and unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`).
+  - **City × Cuisine coverage gaps & naming mismatch** affecting specific intents (notably Intent `#6` references non-existent `"Spice House 7"` while `R007` is `"Dosa Junction 7"`; Intent `#5` asks for Paneer Biryani in Pune where 0 Biryani restaurants exist).
+
+Full details: [DATASET_REPORT.md](DATASET_REPORT.md).
+
+---
+
+## 4. Architecture & Design Documentation
+
+- **System Architecture & Requirements Matrix**: [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Dataset Inspection Report**: [DATASET_REPORT.md](DATASET_REPORT.md)
+- **Security & Threat Model (13 Threats)**: [THREAT_MODEL.md](THREAT_MODEL.md)
+- **Milestone-Based Implementation Plan**: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
+
+**High-Level Architecture**: A modular FastAPI monolith exposes REST endpoints (`/api/*`, including the mandatory unauthenticated `POST /api/eval/token` evaluator provisioning endpoint), an authenticated MCP Streamable HTTP server (`/mcp` with all 8 required tools), and the Genie SSE chat endpoint (`/api/chat/stream`), all backed by one PostgreSQL 16 database and a single `SafetyGuardrailService` choke point. The Genie agent invokes the exact same 8 tools through `/mcp` over an in-process ASGI loopback carrying the user's Bearer JWT, ensuring 100% parity with external MCP clients.
+
+### Key Design Contracts (Synchronized Across All Docs)
+- **Mandatory Eval Token Endpoint**: `POST /api/eval/token` accepts `{diet, allergens?, city, budget?}` (`diet ∈ {"veg", "jain", "eggetarian", "nonveg"}`, `budget -> budget_inr`, `user_id` rejected), creates a fresh isolated user per request without prior signup/login, and returns `{"token": "<valid bearer token>"}`.
+- **Unified ETA Formula**: `eta_minutes = prep_minutes + max(5, round(haversine_km * 2.5) + 3)` with deterministic city-centroid fallback (`max(prep_minutes)` for multi-item carts).
+- **Transparent Demo Pricing Policy**: `delivery_fee_inr = 0`, `tax_inr = 0`, `grand_total_inr = sum(dish.price * quantity)` (explicit hackathon demo assumption; all budget checks apply to `grand_total_inr`).
+- **Three Budget Controls**: Persistent `users.budget_inr`, backend-enforced request-specific `max_total_inr` (carried into `add_to_cart`, `preview_order`, `cart_snapshot_hash`, and `place_order`), and the `> ₹2,000` high-value secondary confirmation gate.
+- **8 Restaurant Search Filters**: City, cuisine, dietary/veg compatibility, `max_dish_price` (distinct from order `max_total_inr`), `min_rating`, `max_eta_minutes`, spice level (`0..5`), and restaurant availability (`only_open`).
+- **M6 Mandatory 9 Evaluation Metrics**: Task success rate, constraint violation count, allergen violation count, dietary violation count, incorrect budget handling count, unauthorized order placement count, average tool calls per intent, average latency & percentiles (`p50`/`p95`/`p99`), and estimated LLM cost (from actual provider token usage + versioned pricing config, or `"unavailable"`).
+
+---
+
+## 4.1 Phase 0 Technical Review Corrections Applied
+
+Following an independent Phase 0 technical review, all five project documents were updated before starting implementation (preserving all original reconnaissance findings and without writing any application code):
+
+1. **Mandatory Evaluation Token Endpoint & Diet Enum Alignment**: Added `POST /api/eval/token` across `ARCHITECTURE.md`, `THREAT_MODEL.md`, `IMPLEMENTATION_PLAN.md`, and `README.md`, mapping `budget -> budget_inr`, creating a fresh user per call without prior signup/login, rejecting caller-supplied `user_id`, documenting evaluator usage and abuse protections, and standardizing user `diet` to `veg | jain | eggetarian | nonveg` (distinct from dataset `dish.veg_type = "egg"`).
+2. **Backend-Enforced Request-Specific Budget (`max_total_inr`)**: Distinguished persistent `users.budget_inr` from conversation-scoped `max_total_inr`; defined persistence on `conversations` & `order_confirmations`, inclusion in `cart_snapshot_hash`, backend rejection (`REQUEST_BUDGET_EXCEEDED`) when e.g. `2 × ₹200 = ₹400 > ₹300`, invalidation on cart/cap change, explicit user revision requirement, and preservation of the `> ₹2,000` gate and all 8 MCP tool names.
+3. **Complete M6 Evaluation Metrics & Cost Accounting**: Added all 9 mandatory evaluation metrics, provider-reported input/output token collection, `tool_audit_logs` tool counting, configurable `eval/model_pricing.json` with source & effective date, and strict `"unavailable"` reporting when usage or pricing cannot be established.
+4. **Allergen Data Limitations & Fail-Closed Policy**: Documented the 7 supported allergens, why `allergens: []` (including 93 `Fish Fry` dishes) does not prove universal allergen safety, and a strict fail-closed `ALLERGEN_UNVERIFIABLE` policy for unsupported or missing allergen metadata without inventing ingredients or modifying dataset records.
+5. **Single Unified ETA Formula & Transparent Demo Pricing**: Locked all documents onto `eta_minutes = prep_minutes + max(5, round(haversine_km * 2.5) + 3)` with documented city-centroid limitations and preserved Bengaluru Intent `#1` benchmark, and adopted `delivery_fee_inr = 0`, `tax_inr = 0`, `grand_total_inr = sum(dish.price * quantity)` as an explicit demo assumption.
+6. **Complete 8 Restaurant Search Filters**: Specified all 8 search filters (city, cuisine, dietary compatibility, `max_dish_price`, `min_rating`, `max_eta_minutes`, spice level, restaurant availability) and explicitly separated single-dish `max_dish_price` from cumulative order `max_total_inr`.
+
+---
+
+## 5. Current Implementation Status
+
+| Milestone / Area | Status | Notes |
+|---|---|---|
+| **Phase 0: Project Reconnaissance & Review Corrections** | **Completed & Verified** | Workspace inspected, dataset downloaded & audited, all 5 design docs authored and corrected per independent technical review. |
+| **Phase 1: Bootstrap, Docker, DB Schema & Seeding** | **Partially Verified (Code Complete; Docker Runtime Blocked)** | Git initialized; `.gitignore`, `.env.example`, `docker-compose.yml` (`config` valid), FastAPI `/health`, all 13 SQLAlchemy 2.0 async models, Alembic `0001_initial_schema` (zero drift), idempotent seeder (`120` restaurants / `3,000` dishes), minimal Next.js placeholder (`tsc` + `next build` passing), and `12/12` PostgreSQL pytest tests passed. **Docker container builds/startup not yet run because local Docker daemon is stopped.** |
+| **M1: Auth, User Profiles & `POST /api/eval/token`** | **Not Implemented** | Schema ready (`users`, `user_addresses`); API & services scheduled for Phase 2. |
+| **M2: Commerce API, Unified ETA, Demo Pricing & Lifecycle** | **Not Implemented** | Schema & seeded catalog ready; API & services scheduled for Phase 3. |
+| **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Not Implemented** | Scheduled for Phase 4. |
+| **M4: Genie AI Agent & Next.js Web UI** | **Not Implemented** | Minimal Next.js placeholder only; Genie agent & UI scheduled for Phase 5. |
+| **M5: Backend-Enforced Safety Guardrails** | **Not Implemented** | DB-level constraints & review-correction columns in place; service-level guardrails scheduled for Phase 3–5. |
+| **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Not Implemented** | Scheduled for Phase 6. |
+| **Bonus Features (Voice, Hinglish, External MCP Kit)** | **Not Implemented** | Deferred until M1–M6 pass all acceptance criteria. |
+
+---
+
+## 6. Commands Actually Executed
+
+| # | Command / Action | Outcome |
+|---|---|---|
+| 1 | Workspace & tooling check (`pwd`, `ls -la`, `find`, `git status`, `which`/`--version` for `python3`, `node`, `npm`, `pnpm`, `uv`, `docker`, `docker-compose`, `curl`, `unzip`, `jq`) | Succeeded (`exit 0`). Confirmed empty workspace, no Git repo; Python `3.11.9`, Node `v23.11.0`, `uv`, Docker `29.7.2` available; `pnpm` not installed. |
+| 2 | `mkdir -p data && curl -fSL ... -o data/twiggy_genie_v1.zip ... && unzip -l data/twiggy_genie_v1.zip` | Succeeded (`exit 0`). HTTP `200`, `87,361` bytes, 6 files listed inside `twiggy_genie_v1/`. |
+| 3 | `unzip -o data/twiggy_genie_v1.zip -d data` + README/CSV/JSON preview | Succeeded (`exit 0`). Extracted all 6 files into `data/twiggy_genie_v1/`. |
+| 4 | Python dataset integrity script (counts, types, nulls, JSON/CSV parity, distributions, duplicates, injection scan) | Succeeded (`exit 0`). Verified 120 restaurants, 3,000 dishes, 40 intents, 0 JSON/CSV diffs, 8 injected descriptions. |
+| 5 | Python deep semantic, city×cuisine matrix, duplicate, and intent feasibility scripts | Succeeded (`exit 0`). Verified all 46 base dishes, 739 duplicate `(restaurant_id, name)` groups, city×cuisine gaps, `Spice House 7` mismatch, and `spice_level=0` count (430). |
+| 6 | Python geo-centroid & Bengaluru Intent `#1` ETA feasibility validation | Succeeded (`exit 0`). Confirmed deterministic ETA formula yields 5–13 valid Bengaluru matches `<= 30` min. |
+| 7 | `shasum -a 256 data/twiggy_genie_v1.zip data/twiggy_genie_v1/* && ls -lh data/twiggy_genie_v1/` | Succeeded (`exit 0`). Recorded exact SHA-256 checksums in `DATASET_REPORT.md`. |
+| 8 | Cross-document consistency & dataset checksum verification script (Python regex + `shasum -a 256` + `find`) | Succeeded (`exit 0`). Verified zero stale diet/pricing/ETA terms, all 6 review corrections + 8 MCP tools synchronized across all 5 docs, dataset SHA-256 checksums unchanged. |
+| 9 | Phase 1 pre-flight check (`docker info`, `docker compose version`, `git --version`, `uv --version`, `lsof`, `psql -d postgres`) | Completed (`docker info` exited `1`: Docker Desktop daemon not running, socket `~/.docker/run/docker.sock` missing; local Homebrew PostgreSQL `14.19` running on `localhost:5432` with `pg_trgm 1.6`; unrelated process using port `8000`). |
+| 10 | `git init -b main` + `docker compose config --quiet` + local PostgreSQL role `twiggy` & databases `twiggy_genie` / `twiggy_genie_test` creation | Succeeded (`exit 0`). Compose schema valid; isolated local DBs provisioned. |
+| 11 | `cd backend && uv sync --dev` | Succeeded (`exit 0`). Created `backend/.venv` (Python 3.11.9) and installed 37 packages. |
+| 12 | `cd backend && uv run alembic upgrade head && uv run alembic check` | Succeeded (`exit 0`). Applied `0001_initial_schema` cleanly; `alembic check` reported `No new upgrade operations detected.` |
+| 13 | `cd backend && uv run python -m app.seed.load_dataset` (executed twice) + direct `psql` count query | Succeeded (`exit 0`). Run #1 inserted `120` restaurants & `3,000` dishes (`111` open, `9` closed, `430` with `spice_level=0`, `25`/restaurant, `0` orphans). Run #2 inserted `0` / `0` (idempotent). |
+| 14 | `cd backend && uv run pytest -v` | Succeeded (`exit 0`): **`12 passed in 3.83s`**, `0` failures, `0` warnings (after fixing one expired-attribute-after-rollback bug in `test_schema.py`). |
+| 15 | Live Uvicorn startup on `127.0.0.1:8001` + `curl http://127.0.0.1:8001/health` + clean shutdown | Succeeded (`exit 0`). Returned `HTTP 200`, `status: "healthy"`, `database.status: "connected"`, `latency_ms: 1.66`, clean JSON startup/shutdown logs. |
+| 16 | `cd frontend && npm install && npm run typecheck && npm run build` | Succeeded (`exit 0`). Installed 105 packages; `tsc --noEmit` passed; Next.js `15.5.31` production standalone build compiled in `1.96s` (`4/4` static pages). |
+
+---
+
+## 7. Tests Actually Executed & Results
+
+### Phase 0 Dataset Integrity Checks
+- JSON vs. CSV parity across 120 restaurants and 3,000 dishes: **PASS (0 diffs)**
+- Referential integrity (`dishes.restaurant_id -> restaurants.id`): **PASS (0 orphans, exact 25 dishes/restaurant)**
+- Primary key uniqueness (`R001`–`R120`, `D0001`–`D3000`, intent IDs `1`–`40`): **PASS**
+- Null/empty-string check across all required dataset columns: **PASS (0 nulls)**
+
+### Phase 1 Automated Tests (`cd backend && uv run pytest -v` against real PostgreSQL `twiggy_genie_test`)
+- **Total**: **12 passed, 0 failed, 0 skipped, 0 warnings** (`3.83s`)
+  - `tests/integration/test_health.py` (**3/3 PASS**): `/health` returns `200` when DB connected; `/health` returns `503` unhealthy when DB unreachable (zero secret leakage); unknown route returns centralized error envelope (`HTTP_404`).
+  - `tests/integration/test_migrations.py` (**1/1 PASS**): Alembic `upgrade head` -> `downgrade -1` (all 13 tables & `pg_trgm` dropped) -> `upgrade head` -> repeat `upgrade head` no-op.
+  - `tests/integration/test_schema.py` (**7/7 PASS**): all 13 tables & `pg_trgm` exist; `users.diet` accepts `veg`/`jain`/`eggetarian`/`nonveg` and rejects `egg`/`vegan`/`pescatarian`; unique email & review-correction columns (`unsupported_allergens`, `is_eval_user`); `restaurants` PK & `price_band=4` accepted (`0`/`5` rejected); `dishes` `veg_type='egg'` accepted (`'eggetarian'` rejected), `spice_level=0..5` accepted (`6` rejected), duplicate `(restaurant_id, name)` accepted, `NULL` allergens distinct from `[]`, nullable `jain_friendly`, FK enforcement; `cart_items` quantity `1..50` & unique `(cart_id, dish_id)`; `orders.confirmation_id` uniqueness & `order_confirmations.request_max_total_inr` / `conversations.active_max_total_inr` / `active_unsupported_allergens`.
+  - `tests/integration/test_seed.py` (**1/1 PASS**): exact `120` restaurants (`111` open, `9` closed matching exact IDs), exact `3,000` dishes (`430` `spice_level=0`, `25`/restaurant, `0` orphans), field-by-field parity with source JSON, repeat seed inserts `0` rows AND preserves runtime-mutated `dishes.is_available = False`.
+
+### Phase 1 Build, Migration & Runtime Verifications
+- `docker compose config --quiet`: **PASS**
+- `alembic check` (ORM vs. `0001_initial_schema` drift check): **PASS** (`No new upgrade operations detected.`)
+- Live Uvicorn HTTP `GET /health` against PostgreSQL `twiggy_genie`: **PASS** (`HTTP 200`, `1.66 ms` DB latency)
+- Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors)
+- **Docker container build & runtime (`docker compose up --build`)**: **NOT EXECUTED (Blocked — local Docker Desktop daemon is stopped)**
+
+---
+
+## 8. Known Issues, Anomalies & Limitations
+
+1. **Docker daemon not running (Phase 1 runtime blocker)**: Docker CLI (`29.7.2`) and Compose (`v5.3.1`) are installed and `docker-compose.yml` passes `docker compose config --quiet`, but `docker info` failed because the Docker Desktop daemon is stopped (`~/.docker/run/docker.sock` absent). Container builds (`postgres:16-alpine`, `backend`, `frontend`) have not yet been executed inside Docker.
+2. **Local PostgreSQL version variance**: Local Phase 1 database verification ran against the host's running Homebrew PostgreSQL **14.19** (`pg_trgm 1.6`), whereas `docker-compose.yml` targets **PostgreSQL 16** (`postgres:16-alpine`). Re-run `docker compose up --build` + `alembic upgrade head` + `pytest` against the PG 16 container once Docker Desktop is started.
+3. **Host port `8000` occupied**: Another unrelated Python process on this machine was listening on port `8000`; live Uvicorn verification therefore ran on `127.0.0.1:8001`. `docker-compose.yml` supports `BACKEND_PORT` and `POSTGRES_PORT` overrides via `.env`.
+4. **Frontend `npm audit` notice**: `npm install` reported 2 transitive audit advisories (`1 moderate, 1 high`); review before Phase 5 UI work.
+5. **Dataset README vs. data mismatches**: `spice_level` includes `0` (430 dishes) while README specifies `1 to 5`; `price_band` only contains `1..3` while README specifies `1 to 4`.
+6. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
+7. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
+8. **M1–M6 unimplemented**: Intentionally deferred per milestone plan; only Phase 1 foundational infrastructure exists.
+
+---
+
+## 9. Next Milestone
+
+**Phase 2 (M1): Authentication, User Preference Profiles & Mandatory `POST /api/eval/token`**  
+*(Phase 1 foundation implemented and locally verified against real PostgreSQL; Docker container build/run remains pending Docker Desktop startup. Awaiting independent technical review before beginning Phase 2.)*

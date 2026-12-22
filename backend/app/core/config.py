@@ -1,0 +1,50 @@
+"""Environment-based application configuration."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed application settings loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    environment: str = Field(default="development")
+    log_level: str = Field(default="INFO")
+
+    database_url: str = Field(
+        default="postgresql+asyncpg://twiggy:twiggy_dev_password@localhost:5432/twiggy_genie"
+    )
+    test_database_url: str = Field(
+        default="postgresql+asyncpg://twiggy:twiggy_dev_password@localhost:5432/twiggy_genie_test"
+    )
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=20, ge=0, le=100)
+    db_health_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
+    cors_origins: str = Field(default="http://localhost:3000")
+    dataset_dir: str = Field(
+        default=str(Path(__file__).resolve().parents[3] / "data" / "twiggy_genie_v1")
+    )
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def dataset_path(self) -> Path:
+        return Path(self.dataset_dir).resolve()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()

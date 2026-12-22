@@ -1,0 +1,44 @@
+# Environment secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Original dataset ZIP archive (extracted files in data/twiggy_genie_v1/ are tracked)
+data/twiggy_genie_v1.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+backend/.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Node / Next.js
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Generated evaluation results & logs
+eval/results/
+*.log
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
