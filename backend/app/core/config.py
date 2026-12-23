@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     order_stage_ofd_sec: int = Field(default=60, ge=1, le=86400)
     order_stage_delivered_sec: int = Field(default=90, ge=1, le=86400)
 
+    # Remote MCP Streamable HTTP server security limits
+    mcp_max_body_bytes: int = Field(default=65536, ge=1024, le=1_048_576)
+    mcp_rate_limit_requests: int = Field(default=300, ge=1, le=100_000)
+    mcp_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

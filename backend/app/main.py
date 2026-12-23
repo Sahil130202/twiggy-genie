@@ -7,6 +7,8 @@ import logging
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.routing import Route
 
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
@@ -20,6 +22,8 @@ from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import require_jwt_secret
+from app.mcp_server.middleware import MCPSecurityASGIApp
+from app.mcp_server.server import create_mcp_server
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     settings = settings_override or get_settings()
     configure_logging(settings.log_level)
+
+    mcp_server = create_mcp_server()
+    mcp_session_manager = StreamableHTTPSessionManager(
+        app=mcp_server,
+        stateless=True,
+        json_response=False,
+        max_request_body_size=settings.mcp_max_body_bytes,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -41,20 +53,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             max_requests=settings.eval_token_rate_limit_requests,
             window_seconds=settings.eval_token_rate_limit_window_seconds,
         )
+        app.state.mcp_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.mcp_rate_limit_requests,
+            window_seconds=settings.mcp_rate_limit_window_seconds,
+        )
         logger.info(
             "Twiggy Genie backend starting",
             extra={"environment": settings.environment},
         )
         try:
-            yield
+            async with mcp_session_manager.run():
+                yield
         finally:
             await engine.dispose()
             logger.info("Twiggy Genie backend shutdown complete")
 
     app = FastAPI(
         title="Twiggy Genie API",
-        version="0.3.0",
-        description="Twiggy Genie backend (Phase 3 / M2 + Core M5: Complete Commerce API & Order Lifecycle).",
+        version="0.4.0",
+        description="Twiggy Genie backend (Phase 4 / M3: Commerce API + Authenticated Streamable HTTP MCP Server at /mcp).",
         lifespan=lifespan,
     )
 
@@ -73,6 +90,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(restaurants_router)
     app.include_router(cart_router)
     app.include_router(orders_router)
+
+    # Mount single official MCP Streamable HTTP endpoint at /mcp (no trailing-slash 307).
+    mcp_asgi_app = MCPSecurityASGIApp(
+        fastapi_app=app,
+        session_manager=mcp_session_manager,
+    )
+    app.router.routes.append(
+        Route(
+            "/mcp",
+            endpoint=mcp_asgi_app,
+            methods=["GET", "POST", "DELETE"],
+            name="mcp_streamable_http",
+            include_in_schema=False,
+        )
+    )
 
     @app.get("/health", tags=["system"])
     async def health_check(request: Request) -> JSONResponse:

@@ -14,16 +14,16 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 
 ## 2. Technology Choices & Project Structure
 
-| Layer | Stack (Phase 3 / M2 + Core M5 Complete) |
+| Layer | Stack (Phase 4 / M3 Complete) |
 |---|---|
 | **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS *(M1 `/register`, `/login`, `/profile` + `HttpOnly` cookie BFF verified; `0` npm vulnerabilities; no commerce/Genie UI built yet)* |
-| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `uv` *(Phase 1 + M1 + Complete Phase 3 / M2 + Core M5: catalog, safety, ETA, persistent cart, order preview/confirmations/placement/lifecycle verified)* |
-| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Phase 1 + M1 + Phase 3A/3B/3C verified in Docker PG `16.16`; no new migrations needed since `0002_fix_order_cascade_fks`)* |
-| **MCP Server** | Official MCP Python SDK, Streamable HTTP transport at `/mcp`, per-user JWT Bearer auth *(Not Implemented — Phase 4 / M3; JWT verifier reused from M1)* |
+| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `mcp==1.30.0`, `uv` *(Phase 1 + M1 + M2 + Core M5 + M3 `/mcp` Streamable HTTP verified)* |
+| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Phase 1–4 verified in Docker PG `16.16`; no new migrations needed since `0002_fix_order_cascade_fks`)* |
+| **MCP Server** | Official MCP Python SDK (`mcp==1.30.0`), stateless Streamable HTTP transport mounted directly at `/mcp` (zero 307 redirects), per-request Bearer JWT auth, `ContextVar` isolation, 8 strictly typed tools, 64 KB body limit, rate limiting & `tool_audit_logs` *(Completed & Verified)* |
 | **AI Agent** | Configurable `LLMProvider` (Gemini / OpenAI / Anthropic / Mock), native tool calling via `/mcp` *(Not Implemented — Phase 5 / M4)* |
 | **Infrastructure** | Docker (`29.7.2`), Docker Compose (`v5.3.1`), Server-Sent Events (SSE) *(All 3 containers built, started, and verified healthy for M1)* |
 
-### Repository Layout (Phase 3 Complete — M2 + Core M5)
+### Repository Layout (Phase 4 Complete — M1, M2 + Core M5, M3)
 ```text
 .
 ├── .env.example
@@ -56,7 +56,7 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │   │       ├── 0001_initial_schema.py
 │   │       └── 0002_fix_order_cascade_fks.py
 │   ├── app/
-│   │   ├── main.py               # create_app() factory, lifespan, /health, M1 & M2 REST routers
+│   │   ├── main.py               # create_app() factory, lifespan (DB + MCP), /health, REST + /mcp
 │   │   ├── core/                 # config.py, constants.py, db.py, errors.py, logging.py, rate_limit.py, security.py
 │   │   ├── models/               # 13 SQLAlchemy 2.0 async ORM models
 │   │   ├── schemas/              # auth.py, eval_auth.py, profile.py, catalog.py, cart.py, order.py
@@ -64,6 +64,7 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │   │   │                         # safety_service.py, eta_service.py, catalog_service.py,
 │   │   │                         # cart_service.py, lifecycle_service.py, order_service.py
 │   │   ├── api/                  # deps.py, auth.py, eval_auth.py, profile.py, restaurants.py, cart.py, orders.py
+│   │   ├── mcp_server/           # context.py, schemas.py, audit.py, server.py, middleware.py
 │   │   └── seed/load_dataset.py  # Idempotent JSON dataset seeder
 │   └── tests/
 │       ├── conftest.py
@@ -72,7 +73,9 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │       ├── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py,
 │       │                         # test_auth.py, test_eval_token.py, test_profile_addresses.py,
 │       │                         # test_catalog_api.py, test_cart_api.py, test_order_lifecycle.py
-│       └── concurrency/          # test_cart_concurrency.py, test_order_concurrency.py
+│       ├── concurrency/          # test_cart_concurrency.py, test_order_concurrency.py
+│       ├── mcp/                  # test_mcp_protocol.py
+│       └── security/             # test_threats_mcp.py
 └── frontend/
     ├── .dockerignore
     ├── Dockerfile
@@ -197,6 +200,39 @@ npm run typecheck && npm run build && npm audit
 - **Canonical Snapshot Hash**: SHA-256 over canonical sorted JSON covering `user_id`, `restaurant_id`, `restaurant_is_open`, full `delivery_address` (`id`, `label`, `address_line`, `city`, `lat`, `lng`), sorted cart items (`dish_id`, `quantity`, `unit_price_inr`, `veg_type`, `jain_friendly`, `allergens` preserving `null` vs `[]`, `is_available`), pricing totals, `user_profile` (`diet`, `allergens`, `unsupported_allergens`, `budget_inr`), and `request_max_total_inr`.
 - **Deterministic Lifecycle Timing Policy**: Configurable via `ORDER_STAGE_ACCEPTED_SEC=15`, `ORDER_STAGE_PREPARING_SEC=30`, `ORDER_STAGE_OFD_SEC=60`, `ORDER_STAGE_DELIVERED_SEC=90`; status events sort deterministically by `(occurred_at, LIFECYCLE_STATUS_RANK[status], id)`.
 
+### Phase 4 (M3) Implemented Remote MCP Streamable HTTP Server (`/mcp`)
+- **Transport & Official SDK (`backend/app/mcp_server/`)**:
+  - Uses the official MCP Python SDK (`mcp==1.30.0`, pinned in `backend/pyproject.toml` and `backend/uv.lock`) via `mcp.server.lowlevel.Server("twiggy-genie")` and `StreamableHTTPSessionManager(stateless=True, json_response=False, max_request_body_size=65536)` managed inside FastAPI's `lifespan` and mounted directly on `/mcp` via Starlette ASGI `Route` (zero 307 redirects, single `/mcp` endpoint).
+- **Authentication, `ContextVar` Isolation & Abuse Protection (`middleware.py`, `context.py`)**:
+  - Every `POST`/`GET`/`DELETE` request to `/mcp` runs through `MCPSecurityASGIApp` **before** MCP dispatch: verifies `Authorization: Bearer <token>` via M1 `extract_bearer_token` + `resolve_authenticated_user` (live PostgreSQL user lookup; accepts both standard login JWTs and `POST /api/eval/token` JWTs; returns `401 UNAUTHORIZED` on missing, malformed, expired, bad-signature, or deleted-user tokens).
+  - Binds an immutable `MCPRequestContext` into a `contextvars.ContextVar` (never a process-global mutable user) and resets it in `finally:`.
+  - Enforces a strict **64 KB** (`MCP_MAX_BODY_BYTES=65536`) body limit on both `Content-Length` and chunked/streaming reads (`413 PAYLOAD_TOO_LARGE` without unbounded buffering), per-IP + per-user sliding-window rate limits (`MCP_RATE_LIMIT_REQUESTS=300` / `60s`, trusted-proxy-aware `X-Forwarded-For`, `429 RATE_LIMIT_EXCEEDED`), and strict JSON parsing rejecting malformed JSON and non-standard `NaN`/`Infinity` constants (`400 INVALID_JSON`).
+- **Exactly Eight Typed MCP Tools (`server.py`, `schemas.py`)**:
+  1. `search_restaurants` — delegates to `catalog_service.search_restaurants` (all 8 search filters + `query`, `delivery_address_id`, `limit`).
+  2. `get_menu` — delegates to `catalog_service.get_restaurant_menu` (`restaurant_id` + optional menu filters).
+  3. `add_to_cart` — delegates to `cart_service.add_cart_item` (`dish_id`, `quantity=1..50`, optional `max_total_inr`, `replace_cart`).
+  4. `view_cart` — delegates to `cart_service.get_cart` (no mandatory args).
+  5. `preview_order` — delegates to `order_service.preview_order` (optional `delivery_address_id`, `max_total_inr`; returns backend `confirmation_id`, hides internal snapshot hash).
+  6. `place_order` — delegates to `order_service.place_order` (`confirmation_id`, `high_value_ack`, `budget_override_ack`).
+  7. `track_order` — delegates to `order_service.get_order` (`order_id`).
+  8. `cancel_order` — delegates to `order_service.cancel_order` (`order_id`, optional `reason`).
+  - All 8 input schemas enforce `extra="forbid"` (`additionalProperties: false` in `tools/list`), `allow_inf_nan=False`, `StrictInt`/`StrictBool`, and expose zero `user_id`/`price`/`unit_price`/`bypass_safety` inputs.
+- **Structured Error Mapping & Isolated Audit Logging (`audit.py`)**:
+  - Domain `AppError`s, `VALIDATION_ERROR`, `UNKNOWN_TOOL`, and unexpected internal errors serialize cleanly as `CallToolResult(isError=True)` with `{"error": {"code": ..., "message": ..., "details": ...}}` preserving all canonical error codes with zero stack traces, SQL, or secrets leaked.
+  - Every tool invocation (success and failure) persists a sanitized, secret-redacted entry into PostgreSQL `tool_audit_logs` (`channel="mcp"`) inside its **own isolated DB session** so an audit write failure can never roll back a completed commerce/order transaction.
+- **Example Streamable HTTP MCP Client Connection**:
+  ```python
+  import httpx
+  from mcp import ClientSession
+  from mcp.client.streamable_http import streamable_http_client
+
+  async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http_client:
+      async with streamable_http_client("http://localhost:8000/mcp", http_client=http_client) as (r, w, _):
+          async with ClientSession(r, w) as session:
+              await session.initialize()
+              tools = (await session.list_tools()).tools  # 8 tools
+  ```
+
 ---
 
 ## 3. Dataset Information
@@ -258,7 +294,7 @@ Following an independent Phase 0 technical review, all five project documents we
 | **Phase 1: Bootstrap, Docker, DB Schema & Seeding** | **Completed & Verified** | Git initialized; `.gitignore`, `.env.example`, `backend/.dockerignore`, `frontend/.dockerignore`, `docker-compose.yml` (all 3 containers built, started, and verified `healthy` in isolated `-p twiggy-p1-verify`), PostgreSQL **`16.16`** + `pg_trgm 1.6`, FastAPI `/health` (`HTTP 200`), all 13 SQLAlchemy 2.0 async models, Alembic `0001_initial_schema` + `0002_fix_order_cascade_fks` (zero drift), atomic idempotent seeder (`120` restaurants / `3,000` dishes verified twice in Docker PG 16), minimal Next.js placeholder (`0` npm vulnerabilities, `tsc` + `next build` + Docker `HTTP 200`), and **`13/13` pytest tests passing against PostgreSQL `16.16`**. |
 | **M1: Auth, User Profiles & `POST /api/eval/token`** | **Completed & Verified** | Argon2id password hashing, HS256 JWT (`sub`/`iss`/`iat`/`exp`/`jti`), live DB user reload, `POST /api/auth/{register,login}`, `GET /api/auth/me`, mandatory `POST /api/eval/token` (feature flag, `<=120m` TTL, per-IP rate limit, `eggetarian`, city-centroid address, unsupported allergens), `GET/PUT /api/profile`, `CRUD /api/profile/addresses` (row-locked single-default invariant, 404 cross-user isolation), Next.js `/register`, `/login`, `/profile` with `HttpOnly` cookie BFF, and `39/39` pytest tests passing against PostgreSQL `16.16`. |
 | **M2 + Core M5 (Phase 3): Commerce API, Unified ETA, Safety Guardrails & Order Lifecycle** | **Completed & Verified (Phases 3A, 3B & 3C Complete)** | **3A**: `SafetyGuardrailService`, `ETAService`, `GET /api/restaurants` (8 filters), `GET /api/restaurants/{id}/menu`. **3B**: Persistent single-restaurant cart, hard `max_total_inr`, live safety, row-locked concurrency, confirmation invalidation. **3C**: `POST /api/orders/preview`, canonical SHA-256 snapshot hashing, 5-min single-use `confirmation_id`, `POST /api/orders` (ACID + 10-way concurrent race verified), `GET /api/orders`, `GET /api/orders/{id}`, deterministic lifecycle (`15s`/`30s`/`60s`/`90s`), and `POST /api/orders/{id}/cancel` (`PLACED`/`ACCEPTED` only). **`191/191` pytest tests passing against PostgreSQL `16.16`**. |
-| **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Not Implemented** | Scheduled for Phase 4. |
+| **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Completed & Verified** | Official `mcp==1.30.0` Python SDK stateless Streamable HTTP server mounted directly at `/mcp`; per-request Bearer JWT auth (standard login & `/api/eval/token`), `ContextVar` concurrency isolation, exact 8 typed tools delegating to M2 domain services, `additionalProperties=false`, 64 KB body cap (`413`), rate limiting (`429`), structured error codes, and isolated `tool_audit_logs` persistence. **`197/197` pytest tests + live TCP Streamable HTTP smoke test passing against PostgreSQL `16.16`**. |
 | **M4: Genie AI Agent & Next.js Web UI** | **Not Implemented** | M1 auth/profile pages only; Genie agent & commerce UI scheduled for Phase 5. |
 | **M5: Backend-Enforced Safety Guardrails** | **Core Backend Guardrails Complete (Phase 3); Agent Gate Deferred to Phase 5** | All backend domain/REST guardrails verified (allergens, fail-closed unsupported/`NULL`, diet/Jain, closed/unavailable, `max_total_inr`, profile budget & `>₹2,000` acks, 5-min single-use snapshot-bound confirmations, 10-way concurrency, cancellation window). Agent-layer `ConfirmationGate` & `CatalogDataFramer` scheduled for Phase 5. |
 | **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Not Implemented** | Scheduled for Phase 6. |
@@ -299,6 +335,7 @@ Following an independent Phase 0 technical review, all five project documents we
 | 27 | Phase 3A verification: rebuilt & started `-p twiggy-p1-verify`, checked `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v`, ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP smoke checks against `:18000` (`/api/restaurants`, `/api/restaurants/R085/menu`, `/api/restaurants/R013/menu`, `fish` fail-closed, `R999` `404`, invalid filter `422`) and `:13000` (`/`, `/login`, `/register`, `/profile`), and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`153 passed in 10.39s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; frontend `tsc --noEmit` & `next build` (13 routes) passed with `0` npm audit vulnerabilities; live HTTP smoke checks verified `R085`=20m / `R097`=24m / `R109`=25m, `R013` `is_open=false` (`0/25` orderable), and `fish` fail-closed (`total=0`). |
 | 28 | Phase 3B verification: rebuilt & started `-p twiggy-p1-verify`, confirmed `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `tests/integration/test_cart_api.py` & `tests/concurrency/test_cart_concurrency.py`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP Cart API smoke checks on `:18000` (empty cart, add under ₹300 cap, over-cap `REQUEST_BUDGET_EXCEEDED`, `PATCH` exceeding profile `budget_inr=300` without hard block, cross-restaurant `409`, failed `replace_cart` on `R013` preserving original cart, peanut `ALLERGEN_BLOCKED`, successful `replace_cart`, item delete, cart clear) & `:13000` routes, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`164 passed in 17.40s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; all 5 real PostgreSQL concurrency tests passed; frontend `tsc --noEmit` & `next build` (`796ms`, 13 routes) passed with `0` npm vulnerabilities; all live HTTP smoke checks passed with clean container logs. |
 | 29 | Phase 3C verification: rebuilt & started `-p twiggy-p1-verify`, verified `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `test_order_snapshot_hash.py`, `test_order_lifecycle.py`, and 10-way concurrent `test_order_concurrency.py`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP smoke checks on `:18000` (`preview` -> `place` -> replay `409` -> cart cleared -> `track`/`list` -> `cancel` -> repeat `409`, plus simultaneous `>₹2,000` & profile-budget ack gating for ₹2,176) & `:13000` routes, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`191 passed in 33.95s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; 10-way concurrent `place_order` produced strictly 1 order & 9 clean `409`s; frontend `tsc --noEmit` & `next build` (`684ms`, 13 routes) passed with `0` npm vulnerabilities; live HTTP smoke checks passed with clean logs. |
+| 30 | Phase 4 (M3) install & verification: `cd backend && uv add "mcp>=1.9.0,<2.0.0"` (`mcp==1.30.0`), rebuilt & started `-p twiggy-p1-verify`, verified `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `tests/mcp/test_mcp_protocol.py` & `tests/security/test_threats_mcp.py`), ran live TCP Streamable HTTP MCP client smoke test against `http://127.0.0.1:18000/mcp` (unauth `401`, `>64 KB` `413`, `initialize`, `tools/list` 8 tools, full 8-tool workflow + `ALLERGEN_BLOCKED` + verified 9 rows in `tool_audit_logs`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`197 passed in 41.83s`**, `0` failures, `0` errors, `0` warnings against PostgreSQL `16.16`; live TCP Streamable HTTP MCP client verified end-to-end against Docker `:18000/mcp`; frontend `tsc --noEmit` & `next build` (`709ms`, 13 routes) passed with `0` npm vulnerabilities. |
 
 ---
 
@@ -310,11 +347,11 @@ Following an independent Phase 0 technical review, all five project documents we
 - Primary key uniqueness (`R001`–`R120`, `D0001`–`D3000`, intent IDs `1`–`40`): **PASS**
 - Null/empty-string check across all required dataset columns: **PASS (0 nulls)**
 
-### Phase 1 + M1 + Complete Phase 3 (3A + 3B + 3C) Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
-- **Total**: **191 passed, 0 failed, 0 skipped, 0 warnings (`33.95s`)**
-  - **Phase 3C Unit Tests (`tests/unit/test_order_snapshot_hash.py`, 3/3 PASS)**: Deterministic ordering invariance, 18-mutation SHA-256 snapshot sensitivity (incl. `allergens=[]` vs `NULL` and `jain_friendly=False` vs `NULL`), and strictly increasing lifecycle offset validation.
-  - **Phase 3C Order Security & Lifecycle Integration Tests (`tests/integration/test_order_lifecycle.py`, 21/21 PASS)**: Auth guards (`401`), all preview validations (empty cart, default/explicit/cross-user/missing address, multi-item `max(prep_minutes)` ETA, `max_total_inr`, closed/unavailable/allergens/diet/Jain creating zero confirmations), 15 parametrized snapshot-tampering mutations between preview & placement (verifying durable `INVALIDATED` persistence & zero orders), confirmation expiry (`+301s` durable `EXPIRED` vs `+299s` boundary success), wrong-user/nonexistent/invalid UUID/consumed replay (empty & re-populated cart), `₹1,999`/`₹2,000`/`₹2,001` high-value boundaries + profile budget ack + simultaneous double-ack + placement-time `request_max_total_inr` enforcement, immutable historical snapshots after catalog edits, cross-user order isolation (`404`), injected-clock `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED` progression (sequential & jump without skipping, zero duplicate events), and cancellation allowed in `PLACED`/`ACCEPTED` vs rejected (`409 ORDER_NOT_CANCELLABLE`) in `PREPARING`/`OUT_FOR_DELIVERY`/`DELIVERED`/repeat.
-  - **Phase 3C PostgreSQL 16 Concurrency Tests (`tests/concurrency/test_order_concurrency.py`, 3/3 PASS)**: 10-way concurrent `place_order` (`1` created `201`, `9` rejected `409 CONFIRMATION_ALREADY_USED`, `0` 500s, `1` order, `1` consumed confirmation, cleared cart, `1` `PLACED` event), 8-way concurrent tracking at `+95s` (`5` exact events, `0` duplicates), and concurrent cancel+tracking races in both `ACCEPTED` (`1` cancel succeeds, `2` `409`) and `PREPARING` (all `3` cancels `409`).
+### Phase 1 + M1 + M2 + Core M5 + M3 Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
+- **Total**: **197 passed, 0 failed, 0 skipped, 0 errors, 0 warnings (`41.83s`)**
+  - **M3 MCP Protocol, Auth, E2E Workflow & Audit Tests (`tests/mcp/test_mcp_protocol.py`, 4/4 PASS)**: Official `streamable_http_client` + `ClientSession` `initialize` & `tools/list` proving strictly `8` exact tools with `additionalProperties=false` and zero `user_id`/`price`/`bypass_safety` inputs; full 8-tool workflow starting from `POST /api/eval/token` through `search_restaurants -> get_menu -> add_to_cart -> view_cart -> preview_order -> place_order -> track_order -> cancel_order` with authoritative PostgreSQL table & `tool_audit_logs` assertions; auth rejection (`401` on missing/malformed/wrong-sig/expired/deleted-user tokens across `POST`/`GET`/`DELETE`), standard login & eval token acceptance, and 8-way interleaved concurrent 2-user `ContextVar` isolation; audit-write failure isolation proving a broken audit DB write cannot roll back a committed `place_order`.
+  - **M3 Adversarial MCP Security & Guardrail Parity Tests (`tests/security/test_threats_mcp.py`, 2/2 PASS)**: Direct MCP bypass blocks (`ALLERGEN_BLOCKED`, `ALLERGEN_UNVERIFIABLE` on `fish`/`Fish Fry`, `DIET_BLOCKED`, `RESTAURANT_CLOSED` on `R013`, `REQUEST_BUDGET_EXCEEDED`, `HIGH_VALUE_ACK_REQUIRED`, `BUDGET_EXCEEDED_ACK_REQUIRED`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED` persisted, `CONFIRMATION_ALREADY_USED`, cross-user cart/confirmation/order isolation); malformed JSON & unquoted `NaN`/`Infinity` (`400 INVALID_JSON`), invalid JSON-RPC (`4xx`), oversized `>64 KB` bodies via `Content-Length` & chunked streaming (`413 PAYLOAD_TOO_LARGE`), `UNKNOWN_TOOL` with `[REDACTED]` audit args, SQLi & XSS search strings (3,000 dishes intact), negative/`0`/`>50`/bool quantities, forbidden `user_id`/`price`/`unit_price`/`bypass_safety` & quoted `"NaN"`/`"Infinity"` (`VALIDATION_ERROR`), and per-IP `/mcp` rate limiting (`429`, ignoring spoofed `X-Forwarded-For`), with zero HTTP 500s and zero leaked stack traces/secrets.
+  - **Phase 3C Regression Tests (27/27 PASS)**: `test_order_snapshot_hash.py` (`3/3`), `test_order_lifecycle.py` (`21/21`), `test_order_concurrency.py` (`3/3`).
   - **Phase 3B Regression Tests (11/11 PASS)**: `test_cart_api.py` (`6/6`), `test_cart_concurrency.py` (`5/5`).
   - **Phase 3A Regression Tests (114/114 PASS)**: `test_safety_service.py` (`64/64`), `test_eta_service.py` (`25/25`), `test_catalog_api.py` (`25/25`).
   - **M1 Regression Tests (26/26 PASS)**: `test_security.py` (`17/17`), `test_auth.py` (`3/3`), `test_eval_token.py` (`3/3`), `test_profile_addresses.py` (`3/3`).
@@ -325,8 +362,8 @@ Following an independent Phase 0 technical review, all five project documents we
 - `docker compose config --quiet`: **PASS**
 - Isolated Docker Compose stack (`-p twiggy-p1-verify`, ports `55432`/`18000`/`13000`, fresh volume `twiggy-p1-verify_postgres_data`): **PASS** (`postgres:16-alpine`, `backend`, `frontend` all built and reached `healthy`)
 - Docker PostgreSQL server & extension: **PASS** (`PostgreSQL 16.16 on aarch64-unknown-linux-musl`, `pg_trgm 1.6`, `120` restaurants / `3,000` dishes preserved)
-- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0002_fix_order_cascade_fks (head)`, `No new upgrade operations detected.` — zero new migrations needed across M1 and Phase 3A/3B/3C)
-- Docker Backend HTTP smoke tests (`:18000`): **PASS** (`/health` `200`, M1 auth/profile/addresses, Phase 3A catalog & Bengaluru ETA benchmarks, Phase 3B cart CRUD/cap/safety, and Phase 3C order preview, placement, replay `409`, tracking/list, cancel + repeat `409`, and simultaneous high-value + profile-budget ack gating)
+- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0002_fix_order_cascade_fks (head)`, `No new upgrade operations detected.` — zero new migrations needed across M1–M3)
+- Docker Backend HTTP & Live TCP `/mcp` smoke tests (`:18000`): **PASS** (`/health` `200`, M1–M2 REST endpoints, plus live TCP official `streamable_http_client` against `http://127.0.0.1:18000/mcp`: unauth `401`, `>64 KB` `413`, `initialize`, `tools/list` 8 tools, full 8-tool workflow, `ALLERGEN_BLOCKED`, and 9 verified rows in `tool_audit_logs`)
 - Docker Frontend HTTP & BFF cookie smoke tests (`:13000`): **PASS** (`/`, `/login`, `/register`, `/profile` all `200`; BFF login sets `HttpOnly` cookie with no raw JWT in body; authenticated `/api/profile` `200`; logout -> `/api/profile` `401`)
 - Frontend `npm audit`: **PASS (`found 0 vulnerabilities`)**
 - Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors, 13 routes compiled)
@@ -347,11 +384,11 @@ Following an independent Phase 0 technical review, all five project documents we
 3. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
 4. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
 5. **M1 in-memory rate limiter scope**: `SlidingWindowRateLimiter` for `POST /api/eval/token` is in-process per backend worker; multi-worker horizontal scaling would require a shared store post-hackathon.
-6. **M3–M6 unimplemented**: MCP server (`/mcp` & 8 typed tools), Genie AI agent & commerce frontend, agent-layer Confirmation Gate, and M6 automated evaluation framework are intentionally deferred to Phases 4–6; dataset dishes have no `description` or `ingredients` column and none are fabricated.
+6. **M4 & M6 unimplemented**: Genie AI agent, LLM provider adapters, SSE streaming chat, agent-layer `ConfirmationGate` & `CatalogDataFramer`, commerce/chat frontend UI, and M6 automated evaluation framework are intentionally deferred to Phases 5–6; dataset dishes have no `description` or `ingredients` column and none are fabricated.
 
 ---
 
 ## 9. Next Milestone
 
-**Phase 4 (M3): MCP Server (`/mcp` Streamable HTTP, Bearer Auth & 8 Typed Tools)**  
-*(Phase 3 / M2 + Core M5 — Phases 3A, 3B, and 3C — is completed and verified against PostgreSQL `16.16` with `191/191` tests passing and `0` npm vulnerabilities. Stopping here and awaiting review before beginning M3.)*
+**Phase 5 (M4): Genie AI Agent Orchestrator (SSE + `/mcp` Loopback) & Next.js Web UI**  
+*(Phase 4 / M3 — Authenticated Remote MCP Streamable HTTP Server at `/mcp` with 8 typed tools — is completed and verified against PostgreSQL `16.16` with `197/197` tests passing, live TCP MCP client verification, and `0` npm vulnerabilities. Stopping here and awaiting review before beginning M4.)*

@@ -1,6 +1,6 @@
 # Twiggy Genie — System Architecture & Requirements Specification
 
-> **Status**: Phase 3 (M2 + Core M5: Catalog, Safety, ETA, Persistent Cart & Complete Order Lifecycle) Implemented & Verified (M3 `/mcp`, M4 Genie Agent/UI, M6 Eval Not Implemented)  
+> **Status**: Phase 4 (M1, M2 + Core M5, and M3 Remote Streamable HTTP `/mcp` Server) Implemented & Verified (M4 Genie Agent/UI & M6 Eval Not Implemented)  
 > **Architecture Pattern**: Modular Monolith Backend (FastAPI + Embedded `/mcp` Streamable HTTP Server + Genie Agent SSE) + Next.js Frontend + PostgreSQL 16  
 > **Key Principle**: **Single Enforcement Choke Point** — REST API, external MCP clients, and the Genie Web Agent all execute identical domain services and backend safety guardrails.
 
@@ -408,7 +408,9 @@ Implemented in `backend/app/services/{order_service,lifecycle_service}.py`, `bac
 - **ACID Placement & Durable Failure Transitions**: Locks strictly in order `users -> carts -> cart_items -> order_confirmations` (extending Phase 3B without cycles). Persists `EXPIRED` (`410 CONFIRMATION_EXPIRED`) and `INVALIDATED` (`409 CART_MODIFIED_SINCE_PREVIEW` / `422 REQUEST_BUDGET_EXCEEDED`) status transitions with an explicit commit before raising, while keeping `PENDING` intact when only explicit `high_value_ack` (`> ₹2,000`, `422 HIGH_VALUE_ACK_REQUIRED`) or `budget_override_ack` (`> users.budget_inr`, `422 BUDGET_EXCEEDED_ACK_REQUIRED`) is missing. Commits immutable `orders` + `order_items` snapshots + initial `PLACED` event + `CONSUMED` confirmation (`UNIQUE(confirmation_id)`) + cart clear atomically.
 - **Deterministic Lifecycle & Cancellation**: Row-locked (`SELECT ... FROM orders FOR UPDATE`) lazy progression (`15s` `ACCEPTED` -> `30s` `PREPARING` -> `60s` `OUT_FOR_DELIVERY` -> `90s` `DELIVERED`) using authoritative PostgreSQL `NOW()` (or injectable `app.state.clock` in tests), never skipping stages or emitting duplicates, sorted causally by `(occurred_at, LIFECYCLE_STATUS_RANK[status], id)`. Cancellation advances lifecycle first and succeeds strictly in `PLACED`/`ACCEPTED` (`409 ORDER_NOT_CANCELLABLE` otherwise) without restoring active cart items.
 
-### 5.2 MCP Server & 8 Required Tools (`/mcp`)
+### 5.2 MCP Server & 8 Required Tools (`/mcp`) — Implemented in Phase 4 (M3)
+
+Implemented in `backend/app/mcp_server/{context,schemas,audit,server,middleware}.py` using the official MCP Python SDK (`mcp==1.30.0`, `mcp.server.lowlevel.Server` + `StreamableHTTPSessionManager(stateless=True, json_response=False, max_request_body_size=65536)`), wired into FastAPI's `lifespan` and exposed at `/mcp` via a direct ASGI `Route` (zero trailing-slash 307 redirects). `MCPSecurityASGIApp` enforces trusted-proxy-aware per-IP/per-user rate limiting (`429`), M1 Bearer JWT + live PostgreSQL user auth (`401`), bounded 64 KB body limits (`413`), strict JSON parsing rejecting `NaN`/`Infinity` (`400`), and `ContextVar` isolation with guaranteed `finally` reset. Every tool delegates strictly to existing M2 domain services, validates via Pydantic v2 (`extra="forbid"`, `allow_inf_nan=False`, `StrictInt`/`StrictBool`), maps errors to `CallToolResult(isError=True)` preserving canonical error codes, and writes sanitized audit records into `tool_audit_logs` in an isolated DB session.
 
 All 8 mandatory tools are exposed via the Official MCP Python SDK over Streamable HTTP at `/mcp` and delegate directly to the backend domain services. Both `GET /api/restaurants` and `search_restaurants` support all **8 required search filters** (city, cuisine, dietary/veg compatibility, max dish price, min restaurant rating, delivery ETA, spice level, and restaurant availability) and explicitly separate **`max_dish_price`** (single-item filter) from **`max_total_inr`** (cumulative order budget).
 

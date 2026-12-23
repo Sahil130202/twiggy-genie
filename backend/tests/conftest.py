@@ -1,5 +1,6 @@
 """Shared pytest fixtures backed by a real PostgreSQL test database."""
 
+import asyncio
 from collections.abc import AsyncIterator
 import os
 from pathlib import Path
@@ -107,7 +108,12 @@ async def api_client(
     test_db_url: str,
     db_session: AsyncSession,  # ensures clean truncated DB before each API test
 ) -> AsyncIterator[AsyncClient]:
-    """Provide an HTTPX AsyncClient wired to a fresh FastAPI app against PostgreSQL."""
+    """Provide an HTTPX AsyncClient wired to a fresh FastAPI app against PostgreSQL.
+
+    Runs the ASGI lifespan inside a single dedicated task (matching Uvicorn) so
+    AnyIO task groups such as StreamableHTTPSessionManager.run() enter and exit
+    within the exact same task across pytest-asyncio fixture setup/teardown.
+    """
     _ = db_session
     app = create_app(
         Settings(
@@ -121,9 +127,30 @@ async def api_client(
             eval_token_rate_limit_window_seconds=60,
         )
     )
-    async with app.router.lifespan_context(app):
+    started = asyncio.Event()
+    stop = asyncio.Event()
+    lifespan_errors: list[BaseException] = []
+
+    async def _run_lifespan() -> None:
+        try:
+            async with app.router.lifespan_context(app):
+                started.set()
+                await stop.wait()
+        except BaseException as exc:  # pragma: no cover
+            lifespan_errors.append(exc)
+            started.set()
+
+    lifespan_task = asyncio.create_task(_run_lifespan())
+    await started.wait()
+    if lifespan_errors:
+        raise lifespan_errors[0]
+
+    try:
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://testserver",
         ) as client:
             yield client
+    finally:
+        stop.set()
+        await lifespan_task
