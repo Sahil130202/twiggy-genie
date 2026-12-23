@@ -32,7 +32,7 @@ export default function LoginPage() {
         return;
       }
 
-      router.push("/profile");
+      router.push("/genie");
       router.refresh();
     } catch {
       setErrorMessage("Network error while signing in. Please try again.");

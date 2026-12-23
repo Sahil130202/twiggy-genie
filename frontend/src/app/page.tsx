@@ -5,22 +5,31 @@ export default function HomePage() {
     <main className="mx-auto flex max-w-4xl flex-col gap-8 px-6 py-14">
       <section className="space-y-3">
         <p className="text-xs font-semibold uppercase tracking-widest text-amber-400">
-          India AI Open Hackathon — Phase 2 (M1)
+          India AI Open Hackathon
         </p>
         <h1 className="text-4xl font-bold tracking-tight text-white">
           Twiggy Genie
         </h1>
         <p className="max-w-2xl text-base text-slate-300">
-          Manage your account, dietary restrictions, allergen profile, and saved delivery
-          addresses. Restaurant search, cart, MCP tools, and the Genie chat workspace
-          will be added in subsequent milestones (M2–M4).
+          Discover restaurants, browse menus, build your cart, review orders, and track
+          deliveries through natural conversation — backed by deterministic safety,
+          allergen, dietary, and budget guardrails.
         </p>
       </section>
 
       <section
-        aria-label="Account actions"
-        className="grid gap-4 sm:grid-cols-3"
+        aria-label="Workspace actions"
+        className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"
       >
+        <Link
+          href="/genie"
+          className="rounded-xl border border-amber-500/50 bg-amber-950/20 p-6 transition hover:border-amber-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+        >
+          <h2 className="text-lg font-semibold text-amber-200">Open Genie Chat</h2>
+          <p className="mt-2 text-sm text-slate-300">
+            Chat with Genie, inspect live cart totals, confirm orders, and track deliveries.
+          </p>
+        </Link>
         <Link
           href="/register"
           className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 transition hover:border-amber-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"

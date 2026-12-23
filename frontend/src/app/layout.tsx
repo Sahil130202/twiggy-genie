@@ -3,9 +3,9 @@ import Link from "next/link";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Twiggy Genie — Account & Preferences (M1)",
+  title: "Twiggy Genie — AI Food Ordering Assistant",
   description:
-    "Twiggy Genie authentication, dietary safety preferences, and delivery addresses.",
+    "Conversational AI food ordering with backend-enforced dietary, allergen, budget, and confirmation guardrails.",
 };
 
 export default function RootLayout({
@@ -25,6 +25,12 @@ export default function RootLayout({
               Twiggy Genie
             </Link>
             <nav aria-label="Primary navigation" className="flex items-center gap-4 text-sm">
+              <Link
+                href="/genie"
+                className="font-medium text-amber-300 transition hover:text-amber-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+              >
+                Genie
+              </Link>
               <Link
                 href="/login"
                 className="text-slate-300 transition hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"

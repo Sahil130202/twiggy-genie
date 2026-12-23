@@ -73,7 +73,7 @@ export default function RegisterPage() {
         return;
       }
 
-      router.push("/profile");
+      router.push("/genie");
       router.refresh();
     } catch {
       setErrorMessage("Network error while creating your account. Please try again.");
