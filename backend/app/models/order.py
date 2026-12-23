@@ -55,20 +55,20 @@ class OrderConfirmation(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    cart_id: Mapped[uuid.UUID] = mapped_column(
+    cart_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("carts.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("carts.id", ondelete="SET NULL"),
+        nullable=True,
     )
     restaurant_id: Mapped[str] = mapped_column(
         String(16),
         ForeignKey("restaurants.id", ondelete="RESTRICT"),
         nullable=False,
     )
-    delivery_address_id: Mapped[uuid.UUID] = mapped_column(
+    delivery_address_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("user_addresses.id", ondelete="RESTRICT"),
-        nullable=False,
+        ForeignKey("user_addresses.id", ondelete="SET NULL"),
+        nullable=True,
     )
     cart_snapshot_hash: Mapped[str] = mapped_column(Text, nullable=False)
     snapshot_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -155,7 +155,7 @@ class Order(Base):
     )
     confirmation_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("order_confirmations.id", ondelete="RESTRICT"),
+        ForeignKey("order_confirmations.id", ondelete="NO ACTION"),
         nullable=False,
         unique=True,
     )
@@ -202,10 +202,12 @@ class Order(Base):
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
     status_events: Mapped[list["OrderStatusEvent"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 

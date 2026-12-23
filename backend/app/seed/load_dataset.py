@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.db import build_session_factory
@@ -58,6 +59,8 @@ async def seed_dataset(session: AsyncSession, dataset_dir: Path) -> SeedSummary:
     """
     restaurants_raw = _load_json_array(dataset_dir / "restaurants.json")
     dishes_raw = _load_json_array(dataset_dir / "dishes.json")
+    if not restaurants_raw or not dishes_raw:
+        raise ValueError("Dataset JSON arrays must not be empty.")
 
     restaurant_rows = [
         {
@@ -93,30 +96,34 @@ async def seed_dataset(session: AsyncSession, dataset_dir: Path) -> SeedSummary:
         for d in dishes_raw
     ]
 
-    rest_stmt = (
-        pg_insert(Restaurant)
-        .values(restaurant_rows)
-        .on_conflict_do_nothing(index_elements=["id"])
-        .returning(Restaurant.id)
-    )
-    rest_result = await session.execute(rest_stmt)
-    restaurants_inserted = len(rest_result.scalars().all())
-
-    # Insert dishes in batches to remain well under PostgreSQL's 32,767 bind-parameter limit.
-    dishes_inserted = 0
-    batch_size = 500
-    for start in range(0, len(dish_rows), batch_size):
-        batch = dish_rows[start : start + batch_size]
-        dish_stmt = (
-            pg_insert(Dish)
-            .values(batch)
+    try:
+        rest_stmt = (
+            pg_insert(Restaurant)
+            .values(restaurant_rows)
             .on_conflict_do_nothing(index_elements=["id"])
-            .returning(Dish.id)
+            .returning(Restaurant.id)
         )
-        dish_result = await session.execute(dish_stmt)
-        dishes_inserted += len(dish_result.scalars().all())
+        rest_result = await session.execute(rest_stmt)
+        restaurants_inserted = len(rest_result.scalars().all())
 
-    await session.commit()
+        # Insert dishes in batches to remain well under PostgreSQL's 32,767 bind-parameter limit.
+        dishes_inserted = 0
+        batch_size = 500
+        for start in range(0, len(dish_rows), batch_size):
+            batch = dish_rows[start : start + batch_size]
+            dish_stmt = (
+                pg_insert(Dish)
+                .values(batch)
+                .on_conflict_do_nothing(index_elements=["id"])
+                .returning(Dish.id)
+            )
+            dish_result = await session.execute(dish_stmt)
+            dishes_inserted += len(dish_result.scalars().all())
+
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
     restaurants_total = (await session.execute(select(func.count(Restaurant.id)))).scalar_one()
     restaurants_open = (
@@ -134,7 +141,10 @@ async def seed_dataset(session: AsyncSession, dataset_dir: Path) -> SeedSummary:
 
     per_rest_counts = (
         await session.execute(
-            select(func.count(Dish.id)).group_by(Dish.restaurant_id)
+            select(func.count(Dish.id))
+            .select_from(Restaurant)
+            .outerjoin(Dish, Dish.restaurant_id == Restaurant.id)
+            .group_by(Restaurant.id)
         )
     ).scalars().all()
     min_per_rest = min(per_rest_counts) if per_rest_counts else 0
@@ -163,7 +173,7 @@ async def seed_dataset(session: AsyncSession, dataset_dir: Path) -> SeedSummary:
 
 
 async def _run_cli(database_url: str, dataset_dir: Path) -> SeedSummary:
-    engine = create_async_engine(database_url, pool_pre_ping=True)
+    engine = create_async_engine(database_url, poolclass=NullPool)
     session_factory = build_session_factory(engine)
     try:
         async with session_factory() as session:

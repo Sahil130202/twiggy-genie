@@ -51,8 +51,14 @@ async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     assert EXPECTED_TABLES.issubset(tables_at_head)
     assert await _has_pg_trgm(db_engine)
 
-    # Downgrade one revision to base (empty schema) in disposable test DB.
+    # Downgrade one revision (0002 -> 0001) and verify tables remain intact.
     run_alembic(["downgrade", "-1"], test_db_url)
+    tables_at_0001 = await _public_tables(db_engine)
+    assert EXPECTED_TABLES.issubset(tables_at_0001)
+    assert await _has_pg_trgm(db_engine)
+
+    # Downgrade all the way to base (empty schema) in disposable test DB.
+    run_alembic(["downgrade", "base"], test_db_url)
     tables_after_downgrade = await _public_tables(db_engine)
     assert EXPECTED_TABLES.isdisjoint(tables_after_downgrade)
     assert not await _has_pg_trgm(db_engine)

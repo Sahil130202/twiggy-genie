@@ -57,6 +57,7 @@ class Cart(Base):
     items: Mapped[list["CartItem"]] = relationship(
         back_populates="cart",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 

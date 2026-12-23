@@ -313,9 +313,9 @@ erDiagram
 - `restaurants`: `PRIMARY KEY (id)` (`R001`–`R120`), `CHECK (price_band BETWEEN 1 AND 4)`, index on `(city, is_open, cuisine)`, `pg_trgm` GIN index on `name`.
 - `dishes`: `PRIMARY KEY (id)` (`D0001`–`D3000`), `FOREIGN KEY (restaurant_id) REFERENCES restaurants(id)`, `CHECK (veg_type IN ('veg', 'egg', 'nonveg'))`, `CHECK (spice_level BETWEEN 0 AND 5)` (allows `0` per actual dataset!), `CHECK (price > 0)`, `CHECK (prep_minutes > 0)`, `jain_friendly BOOLEAN` (nullable-safe in code; seeded non-null from dataset), `is_available BOOLEAN NOT NULL DEFAULT TRUE`, GIN index on `allergens`, `pg_trgm` GIN index on `name`, B-tree on `(restaurant_id, veg_type, price)`. **No `UNIQUE(restaurant_id, name)` constraint** (preserves all 739 duplicate dish-name groups).
 - `cart_items`: `UNIQUE(cart_id, dish_id)`, `CHECK (quantity BETWEEN 1 AND 50)`.
-- `order_confirmations`: `CHECK (status IN ('PENDING', 'CONSUMED', 'EXPIRED', 'INVALIDATED'))`, `CHECK (request_max_total_inr IS NULL OR request_max_total_inr > 0)`, index on `(user_id, status)`.
+- `order_confirmations`: `CHECK (status IN ('PENDING', 'CONSUMED', 'EXPIRED', 'INVALIDATED'))`, `CHECK (request_max_total_inr IS NULL OR request_max_total_inr > 0)`, `cart_id` and `delivery_address_id` nullable with `ON DELETE SET NULL` (allowing saved-address removal and eval-user cleanup while preserving full `snapshot_payload`), index on `(user_id, status)`.
 - `conversations`: `active_confirmation_id` typed as `UUID REFERENCES order_confirmations(id) ON DELETE SET NULL` (matching `order_confirmations.id` UUID PK for referential integrity), `CHECK (active_max_total_inr IS NULL OR active_max_total_inr > 0)`.
-- `orders`: `UNIQUE(confirmation_id)` — database-level hard guarantee against confirmation replay or double-placement under concurrency.
+- `orders`: `UNIQUE(confirmation_id)` with `ON DELETE NO ACTION` (blocks direct deletion of referenced confirmations while allowing single-statement `DELETE FROM users` cascade cleanup).
 
 ---
 

@@ -74,6 +74,7 @@ class Conversation(Base):
     messages: Mapped[list["ConversationMessage"]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 

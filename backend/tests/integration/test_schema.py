@@ -416,3 +416,104 @@ async def test_confirmation_uniqueness_per_order_and_conversation_fields(
     with pytest.raises(IntegrityError):
         await db_session.commit()
     await db_session.rollback()
+
+
+async def test_cascade_deletion_user_cleanup_and_address_removal(
+    db_session: AsyncSession,
+) -> None:
+    """Verify user cascade cleanup and saved-address deletion work cleanly without breaking confirmation integrity."""
+    user = _make_user(email="eval_cleanup@example.com", diet="eggetarian")
+    rest = _make_restaurant("R901")
+    dish = _make_dish("D9001", allergens=[], price=200)
+    db_session.add_all([user, rest, dish])
+    await db_session.flush()
+
+    addr = UserAddress(
+        user_id=user.id,
+        label="Office",
+        address_line="Hitech City",
+        city="Hyderabad",
+        lat=17.4483,
+        lng=78.3915,
+        is_default=True,
+    )
+    cart = Cart(user_id=user.id, restaurant_id=rest.id)
+    db_session.add_all([addr, cart])
+    await db_session.flush()
+
+    conf = OrderConfirmation(
+        user_id=user.id,
+        cart_id=cart.id,
+        restaurant_id=rest.id,
+        delivery_address_id=addr.id,
+        cart_snapshot_hash="sha256:cascade",
+        snapshot_payload={"items": [{"dish_id": "D9001", "qty": 1}]},
+        subtotal_inr=200,
+        delivery_fee_inr=0,
+        tax_inr=0,
+        grand_total_inr=200,
+        eta_minutes=20,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    db_session.add(conf)
+    await db_session.flush()
+
+    order = Order(
+        user_id=user.id,
+        restaurant_id=rest.id,
+        confirmation_id=conf.id,
+        delivery_address_snapshot="Hitech City, Hyderabad",
+        delivery_lat=17.4483,
+        delivery_lng=78.3915,
+        subtotal_inr=200,
+        delivery_fee_inr=0,
+        tax_inr=0,
+        grand_total_inr=200,
+        eta_minutes=20,
+        status="PLACED",
+    )
+    db_session.add(order)
+    await db_session.commit()
+
+    user_id = user.id
+    addr_id = addr.id
+    conf_id = conf.id
+
+    # 1. Direct deletion of an OrderConfirmation referenced by an Order must still be rejected.
+    with pytest.raises(IntegrityError):
+        await db_session.execute(
+            text("DELETE FROM order_confirmations WHERE id = :cid"),
+            {"cid": conf_id},
+        )
+        await db_session.commit()
+    await db_session.rollback()
+
+    # 2. Deleting a saved UserAddress referenced by an OrderConfirmation must SET NULL, not fail.
+    await db_session.execute(
+        text("DELETE FROM user_addresses WHERE id = :aid"),
+        {"aid": addr_id},
+    )
+    await db_session.commit()
+    refreshed_conf = (
+        await db_session.execute(
+            select(OrderConfirmation).where(OrderConfirmation.id == conf_id)
+        )
+    ).scalar_one()
+    assert refreshed_conf.delivery_address_id is None
+
+    # 3. Deleting the User (e.g., eval user cleanup) must cascade cleanly across carts, confirmations, and orders.
+    await db_session.execute(
+        text("DELETE FROM users WHERE id = :uid"),
+        {"uid": user_id},
+    )
+    await db_session.commit()
+    remaining_orders = (
+        await db_session.execute(select(Order).where(Order.user_id == user_id))
+    ).scalars().all()
+    remaining_confs = (
+        await db_session.execute(
+            select(OrderConfirmation).where(OrderConfirmation.user_id == user_id)
+        )
+    ).scalars().all()
+    assert remaining_orders == []
+    assert remaining_confs == []

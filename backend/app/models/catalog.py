@@ -56,6 +56,7 @@ class Restaurant(Base):
     dishes: Mapped[list["Dish"]] = relationship(
         back_populates="restaurant",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 

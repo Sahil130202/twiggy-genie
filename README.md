@@ -44,6 +44,7 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │       ├── dishes.json / dishes.csv
 │       └── intents.json
 ├── backend/
+│   ├── .dockerignore
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   ├── uv.lock
@@ -51,7 +52,9 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │   ├── alembic/
 │   │   ├── env.py
 │   │   ├── script.py.mako
-│   │   └── versions/0001_initial_schema.py
+│   │   └── versions/
+│   │       ├── 0001_initial_schema.py
+│   │       └── 0002_fix_order_cascade_fks.py
 │   ├── app/
 │   │   ├── main.py               # create_app() factory, lifespan, /health
 │   │   ├── core/                 # config.py, db.py, errors.py, logging.py
@@ -61,6 +64,7 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │       ├── conftest.py
 │       └── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py
 └── frontend/
+    ├── .dockerignore
     ├── Dockerfile
     ├── package.json / package-lock.json
     ├── next.config.ts / tsconfig.json / tailwind.config.ts / postcss.config.mjs
@@ -154,7 +158,7 @@ Following an independent Phase 0 technical review, all five project documents we
 | Milestone / Area | Status | Notes |
 |---|---|---|
 | **Phase 0: Project Reconnaissance & Review Corrections** | **Completed & Verified** | Workspace inspected, dataset downloaded & audited, all 5 design docs authored and corrected per independent technical review. |
-| **Phase 1: Bootstrap, Docker, DB Schema & Seeding** | **Partially Verified (Code Complete; Docker Runtime Blocked)** | Git initialized; `.gitignore`, `.env.example`, `docker-compose.yml` (`config` valid), FastAPI `/health`, all 13 SQLAlchemy 2.0 async models, Alembic `0001_initial_schema` (zero drift), idempotent seeder (`120` restaurants / `3,000` dishes), minimal Next.js placeholder (`tsc` + `next build` passing), and `12/12` PostgreSQL pytest tests passed. **Docker container builds/startup not yet run because local Docker daemon is stopped.** |
+| **Phase 1: Bootstrap, Docker, DB Schema & Seeding** | **Partially Verified (Code Hardened & Locally Verified; Docker PG 16 Runtime Still Blocked)** | Git initialized; `.gitignore`, `.env.example`, `backend/.dockerignore`, `frontend/.dockerignore`, `docker-compose.yml` (`config` valid, non-root lockfile-pinned Dockerfiles + frontend healthcheck), FastAPI `/health`, all 13 SQLAlchemy 2.0 async models, Alembic `0001_initial_schema` + `0002_fix_order_cascade_fks` (zero drift), atomic idempotent seeder (`120` restaurants / `3,000` dishes), minimal Next.js placeholder (`0` npm vulnerabilities via safe `postcss` override, `tsc` + `next build` + live standalone `HTTP 200`), and **`13/13` PostgreSQL pytest tests passing**. **Docker container builds and PostgreSQL 16 runtime verification remain incomplete because the local Docker Desktop daemon is still stopped.** |
 | **M1: Auth, User Profiles & `POST /api/eval/token`** | **Not Implemented** | Schema ready (`users`, `user_addresses`); API & services scheduled for Phase 2. |
 | **M2: Commerce API, Unified ETA, Demo Pricing & Lifecycle** | **Not Implemented** | Schema & seeded catalog ready; API & services scheduled for Phase 3. |
 | **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Not Implemented** | Scheduled for Phase 4. |
@@ -185,6 +189,9 @@ Following an independent Phase 0 technical review, all five project documents we
 | 14 | `cd backend && uv run pytest -v` | Succeeded (`exit 0`): **`12 passed in 3.83s`**, `0` failures, `0` warnings (after fixing one expired-attribute-after-rollback bug in `test_schema.py`). |
 | 15 | Live Uvicorn startup on `127.0.0.1:8001` + `curl http://127.0.0.1:8001/health` + clean shutdown | Succeeded (`exit 0`). Returned `HTTP 200`, `status: "healthy"`, `database.status: "connected"`, `latency_ms: 1.66`, clean JSON startup/shutdown logs. |
 | 16 | `cd frontend && npm install && npm run typecheck && npm run build` | Succeeded (`exit 0`). Installed 105 packages; `tsc --noEmit` passed; Next.js `15.5.31` production standalone build compiled in `1.96s` (`4/4` static pages). |
+| 17 | Phase 1 verification closure: `docker info`, `docker compose version`, `docker compose config --quiet`, `pgrep -fl "Docker\|colima\|orbstack\|com.docker"` | Docker Compose `v5.3.1` & `docker compose config --quiet` passed; **`docker info` exited `1`** (`unix:///Users/sahilnayak/.docker/run/docker.sock: connect: no such file or directory`). No Docker Desktop runtime active; stopped Docker-specific container checks per instructions. |
+| 18 | `cd frontend && npm audit && npm audit --json && npm ls --depth=2` (pre-fix) -> added `"overrides": {"postcss": "^8.5.35"}` -> `npm install && npm audit && npm ls postcss && npm run typecheck && npm run build` + live `node .next/standalone/server.js` HTTP check (`port 13000`) | Succeeded (`exit 0`). Eliminated nested vulnerable `postcss@8.4.31` inside `next@15.5.31` without breaking major upgrade; `npm audit` now reports **`found 0 vulnerabilities`**; `tsc --noEmit` & `next build` (`812ms`) passed; standalone server returned `HTTP 200` (`7,750` bytes). |
+| 19 | Phase 1 self-review fixes (`0002_fix_order_cascade_fks.py`, `.dockerignore`s, non-root lockfile Dockerfiles, frontend healthcheck, `config.py`/`db.py`/`load_dataset.py` fixes) -> `cd backend && uv run alembic upgrade head && uv run alembic check && uv run python -m app.seed.load_dataset && uv run pytest -v` + live Uvicorn `/health` (`port 8001`) | Succeeded (`exit 0`). Upgraded `twiggy_genie` in-place `0001 -> 0002` with zero data loss; `alembic check` reported `No new upgrade operations detected.`; seeder remained idempotent (`0` inserts, `120`/`3,000` totals); **`13 passed in 4.39s`**, `0` warnings; live `/health` returned `HTTP 200` (`latency_ms: 1.07`). |
 
 ---
 
@@ -196,36 +203,44 @@ Following an independent Phase 0 technical review, all five project documents we
 - Primary key uniqueness (`R001`–`R120`, `D0001`–`D3000`, intent IDs `1`–`40`): **PASS**
 - Null/empty-string check across all required dataset columns: **PASS (0 nulls)**
 
-### Phase 1 Automated Tests (`cd backend && uv run pytest -v` against real PostgreSQL `twiggy_genie_test`)
-- **Total**: **12 passed, 0 failed, 0 skipped, 0 warnings** (`3.83s`)
+### Phase 1 Automated Tests (`cd backend && uv run pytest -v` against real local PostgreSQL `14.19` `twiggy_genie_test`)
+- **Total**: **13 passed, 0 failed, 0 skipped, 0 warnings** (`4.39s`)
   - `tests/integration/test_health.py` (**3/3 PASS**): `/health` returns `200` when DB connected; `/health` returns `503` unhealthy when DB unreachable (zero secret leakage); unknown route returns centralized error envelope (`HTTP_404`).
-  - `tests/integration/test_migrations.py` (**1/1 PASS**): Alembic `upgrade head` -> `downgrade -1` (all 13 tables & `pg_trgm` dropped) -> `upgrade head` -> repeat `upgrade head` no-op.
-  - `tests/integration/test_schema.py` (**7/7 PASS**): all 13 tables & `pg_trgm` exist; `users.diet` accepts `veg`/`jain`/`eggetarian`/`nonveg` and rejects `egg`/`vegan`/`pescatarian`; unique email & review-correction columns (`unsupported_allergens`, `is_eval_user`); `restaurants` PK & `price_band=4` accepted (`0`/`5` rejected); `dishes` `veg_type='egg'` accepted (`'eggetarian'` rejected), `spice_level=0..5` accepted (`6` rejected), duplicate `(restaurant_id, name)` accepted, `NULL` allergens distinct from `[]`, nullable `jain_friendly`, FK enforcement; `cart_items` quantity `1..50` & unique `(cart_id, dish_id)`; `orders.confirmation_id` uniqueness & `order_confirmations.request_max_total_inr` / `conversations.active_max_total_inr` / `active_unsupported_allergens`.
-  - `tests/integration/test_seed.py` (**1/1 PASS**): exact `120` restaurants (`111` open, `9` closed matching exact IDs), exact `3,000` dishes (`430` `spice_level=0`, `25`/restaurant, `0` orphans), field-by-field parity with source JSON, repeat seed inserts `0` rows AND preserves runtime-mutated `dishes.is_available = False`.
+  - `tests/integration/test_migrations.py` (**1/1 PASS**): Alembic `upgrade head` (`0002`) -> `downgrade -1` (`0001`) -> `downgrade base` (all 13 tables & `pg_trgm` dropped) -> `upgrade head` -> repeat `upgrade head` no-op.
+  - `tests/integration/test_schema.py` (**8/8 PASS**): all 13 tables & `pg_trgm` exist; `users.diet` accepts `veg`/`jain`/`eggetarian`/`nonveg` and rejects `egg`/`vegan`/`pescatarian`; unique email & review-correction columns (`unsupported_allergens`, `is_eval_user`); `restaurants` PK & `price_band=4` accepted (`0`/`5` rejected); `dishes` `veg_type='egg'` accepted (`'eggetarian'` rejected), `spice_level=0..5` accepted (`6` rejected), duplicate `(restaurant_id, name)` accepted, `NULL` allergens distinct from `[]`, nullable `jain_friendly`, FK enforcement; `cart_items` quantity `1..50` & unique `(cart_id, dish_id)`; `orders.confirmation_id` uniqueness & `order_confirmations.request_max_total_inr` / `conversations.active_max_total_inr` / `active_unsupported_allergens`; **cascade & deletion integrity** (direct delete of referenced `order_confirmations` rejected, saved `user_addresses` deletion sets `delivery_address_id = NULL`, and `DELETE FROM users` cascades cleanly across carts/confirmations/orders).
+  - `tests/integration/test_seed.py` (**1/1 PASS**): exact `120` restaurants (`111` open, `9` closed matching exact IDs), exact `3,000` dishes (`430` `spice_level=0`, `25`/restaurant via `LEFT OUTER JOIN`, `0` orphans), field-by-field parity with source JSON, repeat seed inserts `0` rows AND preserves runtime-mutated `dishes.is_available = False`.
 
-### Phase 1 Build, Migration & Runtime Verifications
+### Phase 1 Security, Build, Migration & Runtime Verifications
 - `docker compose config --quiet`: **PASS**
-- `alembic check` (ORM vs. `0001_initial_schema` drift check): **PASS** (`No new upgrade operations detected.`)
-- Live Uvicorn HTTP `GET /health` against PostgreSQL `twiggy_genie`: **PASS** (`HTTP 200`, `1.66 ms` DB latency)
-- Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors)
-- **Docker container build & runtime (`docker compose up --build`)**: **NOT EXECUTED (Blocked — local Docker Desktop daemon is stopped)**
+- `alembic upgrade head` (in-place `0001 -> 0002` on `twiggy_genie`) & `alembic check`: **PASS** (`No new upgrade operations detected.`)
+- Live Uvicorn HTTP `GET /health` against PostgreSQL `twiggy_genie`: **PASS** (`HTTP 200`, `1.07 ms` DB latency)
+- Frontend `npm audit`: **PASS (`found 0 vulnerabilities`)** after safe non-breaking `postcss` override (`^8.5.35`) keeping `next@15.5.31`
+- Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors, `812ms`)
+- Frontend standalone runtime `node .next/standalone/server.js` `GET /`: **PASS** (`HTTP 200`, `7,750` bytes)
+- **Docker container build & PostgreSQL 16 runtime (`docker compose build/up` + PG 16 tests)**: **NOT EXECUTED (Blocked — local Docker Desktop daemon is stopped)**
+
+### Phase 1 Self-Review Code Corrections Applied
+1. Added `backend/.dockerignore` and `frontend/.dockerignore` to prevent macOS host `.venv`/`node_modules` corruption and `.env` leakage during Linux container builds.
+2. Hardened `backend/Dockerfile` (`uv sync --frozen --no-dev` pinned to `uv.lock`, non-root `appuser`), `frontend/Dockerfile` (strict `npm ci`, non-root `node` user), and added a `frontend` healthcheck to `docker-compose.yml`.
+3. Added additive migration `0002_fix_order_cascade_fks.py` (without mutating already-applied `0001_initial_schema.py`) and updated ORM models (`passive_deletes=True`, nullable `SET NULL` on `order_confirmations.cart_id` / `delivery_address_id`, `NO ACTION` on `orders.confirmation_id`) so `DELETE FROM users` (eval user cleanup) and saved-address deletion work cleanly without violating confirmation integrity.
+4. Hardened `backend/app/seed/load_dataset.py` with explicit atomic `try / commit / rollback`, empty-array validation, `NullPool` for CLI, and `LEFT OUTER JOIN` from `restaurants` for accurate `min_dishes_per_restaurant`.
+5. Replaced fragile `parents[3]` dataset path lookup in `config.py` with container-safe `_default_dataset_dir()`, separated `db_connect_timeout_seconds` from `db_health_timeout_seconds`, and added `pool_recycle=1800` in `db.py`.
 
 ---
 
 ## 8. Known Issues, Anomalies & Limitations
 
-1. **Docker daemon not running (Phase 1 runtime blocker)**: Docker CLI (`29.7.2`) and Compose (`v5.3.1`) are installed and `docker-compose.yml` passes `docker compose config --quiet`, but `docker info` failed because the Docker Desktop daemon is stopped (`~/.docker/run/docker.sock` absent). Container builds (`postgres:16-alpine`, `backend`, `frontend`) have not yet been executed inside Docker.
-2. **Local PostgreSQL version variance**: Local Phase 1 database verification ran against the host's running Homebrew PostgreSQL **14.19** (`pg_trgm 1.6`), whereas `docker-compose.yml` targets **PostgreSQL 16** (`postgres:16-alpine`). Re-run `docker compose up --build` + `alembic upgrade head` + `pytest` against the PG 16 container once Docker Desktop is started.
-3. **Host port `8000` occupied**: Another unrelated Python process on this machine was listening on port `8000`; live Uvicorn verification therefore ran on `127.0.0.1:8001`. `docker-compose.yml` supports `BACKEND_PORT` and `POSTGRES_PORT` overrides via `.env`.
-4. **Frontend `npm audit` notice**: `npm install` reported 2 transitive audit advisories (`1 moderate, 1 high`); review before Phase 5 UI work.
-5. **Dataset README vs. data mismatches**: `spice_level` includes `0` (430 dishes) while README specifies `1 to 5`; `price_band` only contains `1..3` while README specifies `1 to 4`.
-6. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
-7. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
-8. **M1–M6 unimplemented**: Intentionally deferred per milestone plan; only Phase 1 foundational infrastructure exists.
+1. **Docker daemon not running (Mandatory Phase 1 verification still open)**: Docker CLI (`29.7.2`) and Compose (`v5.3.1`) are installed and `docker-compose.yml` passes `docker compose config --quiet`, but `docker info` failed again (`unix:///Users/sahilnayak/.docker/run/docker.sock: connect: no such file or directory`). Container builds (`postgres:16-alpine`, `backend`, `frontend`) and PostgreSQL 16 verification must be run once Docker Desktop is actually started.
+2. **Local PostgreSQL version variance**: Local Phase 1 database verification ran against the host's running Homebrew PostgreSQL **14.19** (`pg_trgm 1.6`), whereas `docker-compose.yml` targets **PostgreSQL 16** (`postgres:16-alpine`).
+3. **Host port `8000` occupied**: Another unrelated Python process on this machine was listening on port `8000`; live Uvicorn verification therefore ran on `127.0.0.1:8001`. `docker-compose.yml` supports `BACKEND_PORT`, `POSTGRES_PORT`, and `FRONTEND_PORT` overrides via `.env`.
+4. **Dataset README vs. data mismatches**: `spice_level` includes `0` (430 dishes) while README specifies `1 to 5`; `price_band` only contains `1..3` while README specifies `1 to 4`.
+5. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
+6. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
+7. **M1–M6 unimplemented**: Intentionally deferred per milestone plan; only Phase 1 foundational infrastructure exists.
 
 ---
 
 ## 9. Next Milestone
 
-**Phase 2 (M1): Authentication, User Preference Profiles & Mandatory `POST /api/eval/token`**  
-*(Phase 1 foundation implemented and locally verified against real PostgreSQL; Docker container build/run remains pending Docker Desktop startup. Awaiting independent technical review before beginning Phase 2.)*
+**Phase 1 Docker PG 16 Runtime Verification (once Docker Desktop is started) -> then Phase 2 (M1): Authentication, User Preference Profiles & Mandatory `POST /api/eval/token`**  
+*(Self-review fixes, npm security remediation to 0 vulnerabilities, and `13/13` local PostgreSQL regression tests are complete. Docker Desktop daemon remains stopped; awaiting independent review and Docker Desktop startup before beginning Phase 2.)*

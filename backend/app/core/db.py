@@ -23,7 +23,8 @@ def build_async_engine(settings: Settings) -> AsyncEngine:
         pool_pre_ping=True,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
-        connect_args={"timeout": settings.db_health_timeout_seconds},
+        pool_recycle=1800,
+        connect_args={"timeout": settings.db_connect_timeout_seconds},
     )
 
 

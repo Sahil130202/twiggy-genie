@@ -7,6 +7,19 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _default_dataset_dir() -> str:
+    """Resolve dataset directory safely across local repo and container layouts."""
+    here = Path(__file__).resolve()
+    candidates = [
+        Path("/app/data/twiggy_genie_v1"),
+        *(parent / "data" / "twiggy_genie_v1" for parent in here.parents),
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return str(candidate)
+    return str(here.parents[min(3, len(here.parents) - 1)] / "data" / "twiggy_genie_v1")
+
+
 class Settings(BaseSettings):
     """Typed application settings loaded from environment variables."""
 
@@ -28,12 +41,11 @@ class Settings(BaseSettings):
     )
     db_pool_size: int = Field(default=10, ge=1, le=100)
     db_max_overflow: int = Field(default=20, ge=0, le=100)
+    db_connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
     db_health_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
     cors_origins: str = Field(default="http://localhost:3000")
-    dataset_dir: str = Field(
-        default=str(Path(__file__).resolve().parents[3] / "data" / "twiggy_genie_v1")
-    )
+    dataset_dir: str = Field(default_factory=_default_dataset_dir)
 
     @property
     def cors_origins_list(self) -> list[str]:
