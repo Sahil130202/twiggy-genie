@@ -1,6 +1,6 @@
 # Twiggy Genie — System Architecture & Requirements Specification
 
-> **Status**: Phase 2 (M1: Authentication, User Profiles & Evaluator Token) Implemented & Verified (M2–M6 Not Implemented)  
+> **Status**: Phase 3A (Catalog Search, Menus, `SafetyGuardrailService` & `ETAService`) Implemented & Verified (Phase 3B Cart, Phase 3C Orders/Lifecycle, M3–M6 Not Implemented)  
 > **Architecture Pattern**: Modular Monolith Backend (FastAPI + Embedded `/mcp` Streamable HTTP Server + Genie Agent SSE) + Next.js Frontend + PostgreSQL 16  
 > **Key Principle**: **Single Enforcement Choke Point** — REST API, external MCP clients, and the Genie Web Agent all execute identical domain services and backend safety guardrails.
 
@@ -377,6 +377,18 @@ Required by the hackathon automated evaluation harness to provision isolated tes
   - Never accepts `user_id` or privilege/role fields (`extra="forbid"`).
   - Provisioned users have strictly standard customer scope (`is_eval_user = true`), full cross-user isolation (`WHERE user_id = :sub`), and bounded token TTL (`EVAL_TOKEN_TTL_MINUTES=120`).
   - Protected by configurable per-IP rate limiting (with generous headroom for parallel grading suites, e.g., `120 req/min`), strict body size limits, periodic cleanup of stale `is_eval_user` rows, audit logging, and an environment feature flag (`ENABLE_EVAL_TOKEN_ENDPOINT=true` in hackathon/eval environments, `false` in production hardening).
+
+### 5.1.1 Implemented Catalog API, Safety Assessment & ETA Resolution (Phase 3A)
+
+Implemented in `backend/app/services/{safety_service,eta_service,catalog_service}.py`, `backend/app/schemas/catalog.py`, and `backend/app/api/restaurants.py`:
+
+- **`SafetyGuardrailService`**: Pure, non-mutating evaluator producing immutable `DishSafetyAssessment` (`dish_id`, `safe_for_user`, `diet_compatible`, `allergen_status ∈ {"safe", "blocked", "unverifiable"}`, `matched_allergens`, `unsupported_allergens`, `reason_code`):
+  - **Diet Matrix**: `veg` (`veg`), `eggetarian` (`veg`/`egg`), `jain` (`veg` AND `jain_friendly is True`; `False` -> `DIET_BLOCKED`, `None` -> `JAIN_COMPATIBILITY_UNCERTAIN`), `nonveg` (all). `resolve_effective_diet` enforces the strictness order `jain > veg > eggetarian > nonveg` so search filters can never loosen the authenticated user's profile diet.
+  - **Allergens**: `(dish.allergens ∪ {"egg" if veg_type == "egg" else ∅}) ∩ user.allergens` -> `blocked` (`ALLERGEN_BLOCKED`); otherwise if `dish.allergens IS NULL` or `user.unsupported_allergens` is non-empty -> `unverifiable` (`ALLERGEN_UNVERIFIABLE`); otherwise `safe`.
+  - **Reason Precedence**: `ALLERGEN_BLOCKED` > `DIET_BLOCKED` / `JAIN_COMPATIBILITY_UNCERTAIN` > `ALLERGEN_UNVERIFIABLE` > `None`.
+- **`ETAService`**: Computes `travel_minutes = max(5, round(haversine_km * 2.5) + 3)` (`R = 6371.0 km`) and `eta_minutes = prep_minutes + travel_minutes` (`max(prep_minutes) + travel_minutes` helper for Phase 3B/3C multi-item carts). Server-side destination priority: (1) owned `delivery_address_id` (`404 RESOURCE_NOT_FOUND` on unowned/missing), (2) default saved `UserAddress` matching target city, (3) authoritative `CITY_CENTROIDS[target_city]`.
+- **`GET /api/restaurants`**: Authenticated, `extra="forbid"` query model supporting all 8 required filters (`city`, `cuisine`, `diet`, `max_dish_price`, `min_rating`, `max_eta_minutes`, `min_spice`/`max_spice` `0..5`, `only_open`) plus `query`, `delivery_address_id`, `limit`. Executes strictly O(1) batched SQL queries (`<= 4` total, zero N+1), deterministic sort `(-rating, estimated_eta_minutes, id)`, and exposes `available_dish_count`, `safe_dish_count`, and `matching_safe_dish_count`.
+- **`GET /api/restaurants/{restaurant_id}/menu`**: Returns authoritative restaurant metadata (`is_open`, `closed_notice`, passive raw `description`) and exact dataset dish rows (`D0001`–`D3000`, no fabricated dish `description`/`ingredients`, explicit `NULL` vs `[]` allergen preservation) annotated with `safe_for_user`, `diet_compatible`, `allergen_status`, `matched_allergens`, `unsupported_allergens`, `reason_code`, `eta_minutes`, and `is_orderable` (`is_open and is_available and safe_for_user`).
 
 ### 5.2 MCP Server & 8 Required Tools (`/mcp`)
 

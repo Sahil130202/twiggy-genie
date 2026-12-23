@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.api.auth import router as auth_router
 from app.api.eval_auth import router as eval_auth_router
 from app.api.profile import router as profile_router
+from app.api.restaurants import router as restaurants_router
 from app.core.config import Settings, get_settings
 from app.core.db import build_async_engine, build_session_factory, check_database_health
 from app.core.errors import register_exception_handlers
@@ -50,8 +51,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Twiggy Genie API",
-        version="0.2.0",
-        description="Twiggy Genie backend (Phase 2 / M1: Authentication, Profiles & Eval Token).",
+        version="0.3.0-a",
+        description="Twiggy Genie backend (Phase 3A: Auth, Profiles, Catalog Search, Safety Guardrails & ETA).",
         lifespan=lifespan,
     )
 
@@ -67,6 +68,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(eval_auth_router)
     app.include_router(profile_router)
+    app.include_router(restaurants_router)
 
     @app.get("/health", tags=["system"])
     async def health_check(request: Request) -> JSONResponse:
