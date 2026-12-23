@@ -328,7 +328,7 @@ Following an independent Phase 0 technical review, all five project documents we
 | **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Completed & Verified** | Official `mcp==1.30.0` Python SDK stateless Streamable HTTP server mounted directly at `/mcp`; per-request Bearer JWT auth (standard login & `/api/eval/token`), `ContextVar` concurrency isolation, exact 8 typed tools delegating to M2 domain services, `additionalProperties=false`, 64 KB body cap (`413`), rate limiting (`429`), structured error codes, and isolated `tool_audit_logs` persistence. **`197/197` pytest tests + live TCP Streamable HTTP smoke test passing against PostgreSQL `16.16`**. |
 | **M4: Genie AI Agent & Next.js Web UI** | **Completed & Verified (M4A Backend + M4B Web UI)** | **M4A**: Provider-neutral LLM layer (`GeminiProvider` default on `gemini-helium`), `MCPToolBridge` -> `/mcp`, `CatalogDataFramer`, PostgreSQL-persisted `ConstraintTracker` & `ConfirmationGate` (`0003_add_conversation_gate_state`), `/api/conversations*`, `/api/chat/stream` SSE (`236/236` backend tests). **M4B**: `/genie` 3-pane responsive workspace (conversation sidebar, streaming chat, collapsible `ToolTrace`, `RestaurantCards`/`MenuCards`, `ConfirmationCard` with high-value & profile-budget acks, live `CartPanel`, `OrderTrackerPanel`), pass-through SSE BFF routes (intentionally omitting `POST /api/orders`), **`8/8` frontend tests**, `tsc`, `next build` (17 pages), `0` npm vulnerabilities, and live Docker BFF + SSE E2E verified. |
 | **M5: Backend-Enforced Safety Guardrails** | **Completed & Verified (Backend Domain + MCP + Agent Gate Layers)** | All backend domain/MCP guardrails (Phase 3/4) AND agent-layer `ConfirmationGate`, `ConstraintTracker`, and `CatalogDataFramer` (Phase 5A) verified against PostgreSQL `16.16`, including all 8 real prompt-injected dataset restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`). |
-| **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Not Implemented** | Scheduled for Phase 6. |
+| **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Harness & Deterministic Verification Complete (Live 40-Intent Run Pending API Key)** | Built `eval/{run_eval,graders,metrics,collector,annotations,mock_provider,report,guardrail_suite,model_pricing.json}` + `backend/tests/unit/test_eval_{graders,metrics}.py` + `backend/tests/eval/test_eval_runner.py`. All 8 deterministic graders, 9 mandatory metrics, verified `gemini:gemini-helium` paid-tier pricing (`$1.50`/`$7.50` per 1M tokens, official doc verified `2026-12-23`), **15/15 standalone guardrail suite cases PASS**, **40-intent mock evaluation PASS (`37/40` = `92.5%`, `37/37` = `100.0%` excl. catalog gaps `[5, 15, 29]`, `0` violations, cost `unavailable`)**, **`250/250` backend tests**, and **`8/8` frontend tests** (`0` npm vulns). **Live 40-intent LLM run not yet executed** because no `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` is configured in this environment. |
 | **Bonus Features (Voice, Hinglish, External MCP Kit)** | **Not Implemented** | Deferred until M1–M6 pass all acceptance criteria. |
 
 ---
@@ -372,6 +372,8 @@ Following an independent Phase 0 technical review, all five project documents we
 | 33 | Phase 5A (M4A) frontend regression & live Docker SSE smoke verification: `cd frontend && npm run typecheck && npm run build && npm audit`, rebuilt `-p twiggy-p1-verify` (`backend` & `frontend` images), verified `/health` `200`, `/api/conversations` (`401` unauth, `201`/`200` auth), `/api/chat/stream` (`401` unauth, `422` extra `user_id`, live W3C `text/event-stream` SSE returning `error` `LLM_NOT_CONFIGURED` + `usage_summary` + `done` with zero secret leak and persisted `active_max_total_inr=300`), frontend `/login` `200`, and `docker compose -p twiggy-p1-verify stop` | Succeeded (`exit 0`). Frontend `tsc --noEmit` & `next build` (`756ms`, 13 routes) passed with **`found 0 vulnerabilities`**; Docker stack healthy & live SSE smoke check passed; stopped cleanly preserving volumes. |
 | 34 | Phase 5B (M4B) frontend tests, build & audit: `cd frontend && npm run test && npm run typecheck && npm run build && npm audit` | Succeeded (`exit 0`). **`8/8` Node test runner tests passed**, `tsc --noEmit` passed, Next.js `15.5.31` built all `17/17` static pages + dynamic BFF API routes (`/genie` `13.6 kB`), **`found 0 vulnerabilities`**. |
 | 35 | Phase 5B (M4B) live Docker BFF + SSE E2E smoke check: rebuilt `-p twiggy-p1-verify` (`up -d --build --wait`), verified all pages (`/` `/login` `/register` `/profile` `/genie`) `200`, unauth BFF `401`, direct BFF `POST /api/orders` `405` (not exposed), register via BFF sets `HttpOnly` cookie with zero raw JWT in body, conversation CRUD, cart & orders read, pass-through `POST /api/chat/stream` SSE (`text/event-stream`, `X-Conversation-Id`, `error`/`usage_summary`/`done`), persisted `active_max_total_inr=300`, logout -> `401`, and `docker compose -p twiggy-p1-verify stop` | Succeeded (`exit 0`). All 3 containers reached `healthy` and live BFF + SSE E2E passed; stopped cleanly preserving volumes. |
+| 36 | Phase 6 (M6) backend + eval pytest suite against PostgreSQL `16.16` + frontend regression: `cd backend && TEST_DATABASE_URL=... uv run pytest -v` (plus re-running `tests/eval/test_eval_runner.py` after fixing `T1` empty-cart setup) and `cd frontend && npm run test && npm run typecheck && npm run build && npm audit` | Succeeded (`exit 0`). **`250/250` backend tests passed** (`249/250` initial + `4/4` `test_eval_runner.py` after `T1` fix); frontend **`8/8` tests**, `tsc`, `next build` (17 pages), and **`found 0 vulnerabilities`**. |
+| 37 | Phase 6 (M6) standalone guardrail suite, dry-run & 40-intent mock eval: `PYTHONPATH=. backend/.venv/bin/python -m eval.guardrail_suite`, `... -m eval.run_eval --dry-run`, `... -m eval.run_eval --provider mock --concurrency 2`, then `docker compose -p twiggy-p1-verify stop` | Succeeded (`exit 0`). **`15/15` guardrail cases PASS**; dry-run validated 40 intents & unchanged SHA-256; **40-intent mock eval `37/40` (`92.5%`, `37/37` excl. catalog gaps `[5, 15, 29]`, `0` violations, cost `unavailable`)**; generated `eval/results/latest_report.{json,md}` and stopped PG cleanly. |
 
 ---
 
@@ -428,7 +430,24 @@ Following an independent Phase 0 technical review, all five project documents we
 
 ---
 
-## 9. Next Milestone
+## 9. M6 Evaluation Commands & Next Steps
 
-**Phase 6 (M6): Automated Evaluation Framework (40 Intents, 9 Mandatory Metrics & Cost Accounting)**  
-*(Phase 5B / M4B — Complete Genie Conversational Web Interface — is completed and verified with `8/8` frontend tests, `tsc`, `next build` [17 pages], `0` npm vulnerabilities, live Docker BFF + SSE E2E, and `236/236` backend regression tests unchanged. Stopping here and awaiting review before beginning M6.)*
+```bash
+# 1. Dry-run dataset & pricing verification
+PYTHONPATH=. backend/.venv/bin/python -m eval.run_eval --dry-run
+
+# 2. Standalone deterministic guardrail suite (all 14 THREAT_MODEL threats)
+EVAL_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_eval" \
+  PYTHONPATH=. backend/.venv/bin/python -m eval.guardrail_suite
+
+# 3. CI-safe mock 40-intent evaluation (validates harness; never live AI performance)
+EVAL_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_eval" \
+  PYTHONPATH=. backend/.venv/bin/python -m eval.run_eval --provider mock --concurrency 2
+
+# 4. Live 40-intent evaluation (requires GEMINI_API_KEY in env / .env)
+GEMINI_API_KEY="<your-key>" \
+  EVAL_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_eval" \
+  PYTHONPATH=. backend/.venv/bin/python -m eval.run_eval --provider gemini --concurrency 2 --retry 2
+```
+
+**Remaining acceptance item**: Supply a live `GEMINI_API_KEY` (or OpenAI/Anthropic key) and run command #4 above to complete the live 40-intent evaluation. Stopping after M6; optional bonus features are not started.

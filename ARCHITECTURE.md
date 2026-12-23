@@ -534,7 +534,9 @@ Implemented in `backend/app/agent/{providers/,mcp_bridge,sanitizer,constraint_tr
 
 ---
 
-## 7. Evaluation Architecture (M6)
+## 7. Evaluation Architecture (M6 — Harness & Guardrails Implemented)
+
+Implemented in `eval/{run_eval,graders,metrics,collector,annotations,mock_provider,report,guardrail_suite,app_harness,sse,evidence}.py` and `eval/model_pricing.json`, with tests in `backend/tests/unit/test_eval_{graders,metrics}.py` and `backend/tests/eval/test_eval_runner.py`.
 
 ### 7.1 Execution Harness (`eval/run_eval.py`)
 - Seeds clean DB state; iterates through all **40** intents (minimum required: 25) in `data/twiggy_genie_v1/intents.json`.

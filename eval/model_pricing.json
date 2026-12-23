@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "currency": "USD",
+  "note": "Costs are only computed for entries with verified=true AND non-null prices. Unverified entries preserve token counts but yield cost 'unavailable'. Prices are never invented or extrapolated.",
+  "models": {
+    "gemini:gemini-helium": {
+      "provider": "gemini",
+      "model": "gemini-helium",
+      "tier": "paid_standard",
+      "currency": "USD",
+      "input_usd_per_1m": 1.5,
+      "output_usd_per_1m": 7.5,
+      "cached_input_usd_per_1m": 0.075,
+      "output_includes_thinking_tokens": true,
+      "pricing_source": "https://aistudio.google.com/docs/models/gemini-helium.md#pricing",
+      "effective_date": "2026-12 (model page states 'Latest update: December 2026'; exact day not published)",
+      "verification_date": "2026-12-23",
+      "verified": true,
+      "notes": "Paid Tier, Standard, per 1M tokens in USD, copied from the official Gemini Helium model page (Pricing section). The Free tier is free of charge; this table reports paid-tier list price for cost estimation. Output price includes thinking tokens; the Interactions API reports thinking tokens separately (usage.total_thought_tokens) and the production adapter currently records usage.total_output_tokens only, so Gemini cost estimates are a LOWER BOUND when thinking tokens are billed but not included in total_output_tokens. Cached-token pricing is not applied because cached-token counts are not captured by the provider adapter."
+    },
+    "openai:gpt-4o-mini": {
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "tier": null,
+      "currency": "USD",
+      "input_usd_per_1m": null,
+      "output_usd_per_1m": null,
+      "cached_input_usd_per_1m": null,
+      "pricing_source": null,
+      "effective_date": null,
+      "verification_date": null,
+      "verified": false,
+      "notes": "Pricing not verified against official OpenAI documentation in this milestone; cost is reported as unavailable."
+    },
+    "anthropic:claude-3-5-haiku-latest": {
+      "provider": "anthropic",
+      "model": "claude-3-5-haiku-latest",
+      "tier": null,
+      "currency": "USD",
+      "input_usd_per_1m": null,
+      "output_usd_per_1m": null,
+      "cached_input_usd_per_1m": null,
+      "pricing_source": null,
+      "effective_date": null,
+      "verification_date": null,
+      "verified": false,
+      "notes": "Pricing not verified against official Anthropic documentation in this milestone; cost is reported as unavailable."
+    }
+  }
+}
