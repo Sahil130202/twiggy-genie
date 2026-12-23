@@ -1,42 +1,55 @@
-export default function HomePage() {
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import Link from "next/link";
 
+export default function HomePage() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col justify-center px-6 py-16">
-      <header className="mb-8 space-y-2">
+    <main className="mx-auto flex max-w-4xl flex-col gap-8 px-6 py-14">
+      <section className="space-y-3">
         <p className="text-xs font-semibold uppercase tracking-widest text-amber-400">
-          India AI Open Hackathon
+          India AI Open Hackathon — Phase 2 (M1)
         </p>
         <h1 className="text-4xl font-bold tracking-tight text-white">
           Twiggy Genie
         </h1>
-        <p className="text-base text-slate-300">
-          Phase 1 foundational infrastructure placeholder. The Genie conversational
-          ordering workspace will be implemented in Phase 5 (M4).
+        <p className="max-w-2xl text-base text-slate-300">
+          Manage your account, dietary restrictions, allergen profile, and saved delivery
+          addresses. Restaurant search, cart, MCP tools, and the Genie chat workspace
+          will be added in subsequent milestones (M2–M4).
         </p>
-      </header>
+      </section>
 
       <section
-        aria-label="Bootstrap status"
-        className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 shadow-sm"
+        aria-label="Account actions"
+        className="grid gap-4 sm:grid-cols-3"
       >
-        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-slate-400">
-          Environment Configuration
-        </h2>
-        <dl className="grid gap-4 sm:grid-cols-2">
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
-            <dt className="text-xs font-medium text-slate-400">Active Milestone</dt>
-            <dd className="mt-1 text-sm font-semibold text-emerald-400">
-              Phase 1 — Infrastructure &amp; Schema Bootstrap
-            </dd>
-          </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
-            <dt className="text-xs font-medium text-slate-400">Backend API URL</dt>
-            <dd className="mt-1 break-all font-mono text-sm text-slate-200">
-              {apiUrl}
-            </dd>
-          </div>
-        </dl>
+        <Link
+          href="/register"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 transition hover:border-amber-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+        >
+          <h2 className="text-lg font-semibold text-white">Create account</h2>
+          <p className="mt-2 text-sm text-slate-300">
+            Register with your diet, allergens, and default city.
+          </p>
+        </Link>
+
+        <Link
+          href="/login"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 transition hover:border-amber-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+        >
+          <h2 className="text-lg font-semibold text-white">Sign in</h2>
+          <p className="mt-2 text-sm text-slate-300">
+            Sign in securely using an HttpOnly server session cookie.
+          </p>
+        </Link>
+
+        <Link
+          href="/profile"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 transition hover:border-amber-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+        >
+          <h2 className="text-lg font-semibold text-white">Profile &amp; Addresses</h2>
+          <p className="mt-2 text-sm text-slate-300">
+            Update diet, allergens, budget, spice preference, and delivery addresses.
+          </p>
+        </Link>
       </section>
     </main>
   );

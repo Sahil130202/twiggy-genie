@@ -1,6 +1,6 @@
 # Twiggy Genie — System Architecture & Requirements Specification
 
-> **Status**: Phase 1 Foundational Infrastructure Implemented & Verified (M1–M6 Not Implemented)  
+> **Status**: Phase 2 (M1: Authentication, User Profiles & Evaluator Token) Implemented & Verified (M2–M6 Not Implemented)  
 > **Architecture Pattern**: Modular Monolith Backend (FastAPI + Embedded `/mcp` Streamable HTTP Server + Genie Agent SSE) + Next.js Frontend + PostgreSQL 16  
 > **Key Principle**: **Single Enforcement Choke Point** — REST API, external MCP clients, and the Genie Web Agent all execute identical domain services and backend safety guardrails.
 
@@ -329,6 +329,13 @@ erDiagram
 3. On every REST request, FastAPI dependency `get_current_user` verifies the JWT signature/expiry and loads the live `User` record from PostgreSQL.
 4. On every `/mcp` HTTP request, the ASGI Bearer Auth Middleware validates `Authorization: Bearer <token>` **before** handing control to the MCP Streamable HTTP handler, rejects invalid/missing tokens with `401 Unauthorized`, and binds the verified `AuthenticatedUser` into a request-scoped `contextvars.ContextVar`.
 5. No REST endpoint or MCP tool accepts `user_id` as an input parameter.
+
+#### Frontend Authentication & Token Storage (Implemented in M1)
+The Next.js App Router frontend uses a **Same-Origin Backend-for-Frontend (BFF) `HttpOnly` Cookie** pattern (`frontend/src/lib/bff.ts`, `frontend/src/app/api/auth/*`, `frontend/src/app/api/profile/*`) rather than storing JWTs in `localStorage` or `sessionStorage`:
+- Browser forms submit credentials to same-origin Next.js Route Handlers (`/api/auth/register`, `/api/auth/login`), which call FastAPI over `BACKEND_INTERNAL_URL` (`http://backend:8000` in Docker, falling back to `NEXT_PUBLIC_API_URL` locally).
+- FastAPI's signed Bearer JWT is stored exclusively in an `HttpOnly; SameSite=Lax; Path=/` cookie (`twiggy_access_token`; `Secure` automatically on HTTPS or `COOKIE_SECURE=true`), and only the sanitized `user` profile JSON is returned to browser JavaScript.
+- Authenticated frontend calls proxy through `/api/auth/me`, `/api/profile`, and `/api/profile/addresses*`, forwarding `Authorization: Bearer <token>` server-side while keeping FastAPI 100% pure stateless Bearer auth for external clients and future `/mcp`.
+- **Security Trade-offs**: Eliminates XSS theft of JWTs from `localStorage`/`sessionStorage`/DOM and preserves sessions cleanly across reloads; requires same-origin `Origin`-vs-`Host` CSRF checks on mutating BFF routes (enforced alongside `SameSite=Lax`) and adds thin Next.js proxy handlers.
 
 #### Mandatory Automated Evaluation Token Endpoint (`POST /api/eval/token`)
 Required by the hackathon automated evaluation harness to provision isolated test users on demand **without prior signup or login**:

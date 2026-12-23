@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
@@ -18,10 +19,12 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from app.core.config import Settings
+from app.main import create_app
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_DIR.parent
 DATASET_DIR = REPO_ROOT / "data" / "twiggy_genie_v1"
+TEST_JWT_SECRET = "unit-and-integration-test-only-jwt-secret-key-64-bytes-long-0001"
 
 
 def get_test_database_url() -> str:
@@ -97,3 +100,30 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     )
     async with factory() as session:
         yield session
+
+
+@pytest_asyncio.fixture
+async def api_client(
+    test_db_url: str,
+    db_session: AsyncSession,  # ensures clean truncated DB before each API test
+) -> AsyncIterator[AsyncClient]:
+    """Provide an HTTPX AsyncClient wired to a fresh FastAPI app against PostgreSQL."""
+    _ = db_session
+    app = create_app(
+        Settings(
+            database_url=test_db_url,
+            jwt_secret=TEST_JWT_SECRET,
+            environment="test",
+            log_level="WARNING",
+            enable_eval_token_endpoint=True,
+            eval_token_ttl_minutes=120,
+            eval_token_rate_limit_requests=120,
+            eval_token_rate_limit_window_seconds=60,
+        )
+    )
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            yield client

@@ -47,9 +47,28 @@ class Settings(BaseSettings):
     cors_origins: str = Field(default="http://localhost:3000")
     dataset_dir: str = Field(default_factory=_default_dataset_dir)
 
+    # Authentication & JWT configuration (no hardcoded fallback secret)
+    jwt_secret: str = Field(default="")
+    jwt_algorithm: str = Field(default="HS256")
+    jwt_issuer: str = Field(default="twiggy-genie")
+    jwt_access_token_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+
+    # Mandatory evaluator token endpoint controls
+    enable_eval_token_endpoint: bool = Field(default=True)
+    eval_token_ttl_minutes: int = Field(default=120, ge=1, le=120)
+    eval_token_rate_limit_requests: int = Field(default=120, ge=1, le=10000)
+    eval_token_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    trusted_proxy_ips: str = Field(default="")
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def trusted_proxy_ips_set(self) -> frozenset[str]:
+        return frozenset(
+            ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()
+        )
 
     @property
     def dataset_path(self) -> Path:

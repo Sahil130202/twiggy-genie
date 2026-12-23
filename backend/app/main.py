@@ -8,10 +8,15 @@ from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.auth import router as auth_router
+from app.api.eval_auth import router as eval_auth_router
+from app.api.profile import router as profile_router
 from app.core.config import Settings, get_settings
 from app.core.db import build_async_engine, build_session_factory, check_database_health
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.security import require_jwt_secret
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +28,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.environment.lower() == "production":
+            require_jwt_secret(settings)
         engine = build_async_engine(settings)
         app.state.settings = settings
         app.state.engine = engine
         app.state.session_factory = build_session_factory(engine)
+        app.state.eval_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.eval_token_rate_limit_requests,
+            window_seconds=settings.eval_token_rate_limit_window_seconds,
+        )
         logger.info(
             "Twiggy Genie backend starting",
             extra={"environment": settings.environment},
@@ -39,8 +50,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Twiggy Genie API",
-        version="0.1.0",
-        description="Twiggy Genie foundational backend (Phase 1 infrastructure).",
+        version="0.2.0",
+        description="Twiggy Genie backend (Phase 2 / M1: Authentication, Profiles & Eval Token).",
         lifespan=lifespan,
     )
 
@@ -52,6 +63,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     register_exception_handlers(app)
+
+    app.include_router(auth_router)
+    app.include_router(eval_auth_router)
+    app.include_router(profile_router)
 
     @app.get("/health", tags=["system"])
     async def health_check(request: Request) -> JSONResponse:

@@ -32,11 +32,15 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-twiggy}:${POSTGRES_PASSWORD:-twiggy_dev_password}@postgres:5432/${POSTGRES_DB:-twiggy_genie}
       DATASET_DIR: /app/data/twiggy_genie_v1
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-      JWT_SECRET: ${JWT_SECRET:-change-me-to-a-long-random-secret-at-least-32-chars}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-signing-secret-replace-before-production-32b}
+      JWT_ACCESS_TOKEN_TTL_MINUTES: ${JWT_ACCESS_TOKEN_TTL_MINUTES:-60}
       CONFIRMATION_TTL_SECONDS: ${CONFIRMATION_TTL_SECONDS:-300}
       HIGH_VALUE_THRESHOLD_INR: ${HIGH_VALUE_THRESHOLD_INR:-2000}
       ENABLE_EVAL_TOKEN_ENDPOINT: ${ENABLE_EVAL_TOKEN_ENDPOINT:-true}
       EVAL_TOKEN_TTL_MINUTES: ${EVAL_TOKEN_TTL_MINUTES:-120}
+      EVAL_TOKEN_RATE_LIMIT_REQUESTS: ${EVAL_TOKEN_RATE_LIMIT_REQUESTS:-120}
+      EVAL_TOKEN_RATE_LIMIT_WINDOW_SECONDS: ${EVAL_TOKEN_RATE_LIMIT_WINDOW_SECONDS:-60}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -61,6 +65,7 @@ services:
     environment:
       NODE_ENV: production
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      BACKEND_INTERNAL_URL: http://backend:8000
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     healthcheck:
