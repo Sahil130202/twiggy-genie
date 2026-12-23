@@ -59,6 +59,12 @@ class Conversation(Base):
         default=list,
         server_default=text("'{}'::text[]"),
     )
+    confirmation_gate_state: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

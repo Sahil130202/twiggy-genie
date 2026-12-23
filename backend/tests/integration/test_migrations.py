@@ -41,21 +41,35 @@ async def _has_pg_trgm(engine: AsyncEngine) -> bool:
         return res.scalar_one_or_none() == 1
 
 
+async def _has_column(engine: AsyncEngine, table: str, column: str) -> bool:
+    async with engine.connect() as conn:
+        res = await conn.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = :t AND column_name = :c"
+            ),
+            {"t": table, "c": column},
+        )
+        return res.scalar_one_or_none() == 1
+
+
 async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     db_engine: AsyncEngine,
     test_db_url: str,
 ) -> None:
-    """Verify downgrade -1 cleans schema and re-running upgrade head restores all tables + pg_trgm."""
-    # Start at head -> verify all 13 tables & pg_trgm exist.
+    """Verify downgrade -1 cleans additive migration and re-running upgrade head restores all tables + pg_trgm."""
+    # Start at head (0003) -> verify all 13 tables, pg_trgm, and confirmation_gate_state exist.
     tables_at_head = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_at_head)
     assert await _has_pg_trgm(db_engine)
+    assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
 
-    # Downgrade one revision (0002 -> 0001) and verify tables remain intact.
+    # Downgrade one revision (0003 -> 0002) and verify column dropped cleanly while tables remain intact.
     run_alembic(["downgrade", "-1"], test_db_url)
-    tables_at_0001 = await _public_tables(db_engine)
-    assert EXPECTED_TABLES.issubset(tables_at_0001)
+    tables_at_prev = await _public_tables(db_engine)
+    assert EXPECTED_TABLES.issubset(tables_at_prev)
     assert await _has_pg_trgm(db_engine)
+    assert not await _has_column(db_engine, "conversations", "confirmation_gate_state")
 
     # Downgrade all the way to base (empty schema) in disposable test DB.
     run_alembic(["downgrade", "base"], test_db_url)
@@ -68,6 +82,7 @@ async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     tables_reupgraded = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_reupgraded)
     assert await _has_pg_trgm(db_engine)
+    assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
 
     # Re-running upgrade head when already at head must be a clean no-op.
     run_alembic(["upgrade", "head"], test_db_url)

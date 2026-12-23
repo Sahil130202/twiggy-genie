@@ -1,0 +1,704 @@
+"""PostgreSQL 16 integration tests for MCPToolBridge, GenieOrchestrator, Conversations & SSE."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import json
+from typing import Any
+import uuid
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.mcp_bridge import MCPToolBridge
+from app.agent.providers import (
+    LLMProviderError,
+    LLMResponse,
+    LLMUsage,
+    MockCallRecord,
+    MockLLMProvider,
+    ToolCall,
+)
+from app.core.config import Settings
+from app.core.errors import AppError
+from app.main import create_app
+from app.mcp_server.server import REQUIRED_MCP_TOOL_NAMES
+from app.models.cart import Cart, CartItem
+from app.models.conversation import Conversation, ConversationMessage, ToolAuditLog
+from app.models.order import Order
+from app.seed.load_dataset import seed_dataset
+from tests.conftest import DATASET_DIR, TEST_JWT_SECRET
+
+
+def parse_sse_frames(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse W3C Server-Sent Event text into ordered `(event_name, json_data)` pairs."""
+    frames: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_text.strip().split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        assert data_lines, f"SSE frame missing data line: {block!r}"
+        frames.append((event_name, json.loads("\n".join(data_lines))))
+    return frames
+
+
+@asynccontextmanager
+async def _start_app_with_provider(
+    test_db_url: str,
+    provider: MockLLMProvider,
+    *,
+    max_tool_iterations: int = 8,
+) -> AsyncIterator[tuple[Any, AsyncClient]]:
+    """Spin up a live FastAPI app + ASGI lifespan task with injected MockLLMProvider."""
+    app = create_app(
+        Settings(
+            database_url=test_db_url,
+            jwt_secret=TEST_JWT_SECRET,
+            environment="test",
+            log_level="WARNING",
+            enable_eval_token_endpoint=True,
+            eval_token_ttl_minutes=120,
+            agent_max_tool_iterations=max_tool_iterations,
+        )
+    )
+    app.state.llm_provider = provider
+    started = asyncio.Event()
+    stop = asyncio.Event()
+    errors: list[BaseException] = []
+
+    async def _run() -> None:
+        try:
+            async with app.router.lifespan_context(app):
+                started.set()
+                await stop.wait()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+            started.set()
+
+    task = asyncio.create_task(_run())
+    await started.wait()
+    if errors:
+        raise errors[0]
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            yield app, client
+    finally:
+        stop.set()
+        await task
+
+
+async def _mint_eval_token(
+    client: AsyncClient,
+    *,
+    diet: str = "veg",
+    allergens: list[str] | None = None,
+    city: str = "Bengaluru",
+    budget: int | None = 500,
+) -> str:
+    payload: dict[str, Any] = {
+        "diet": diet,
+        "allergens": allergens or [],
+        "city": city,
+    }
+    if budget is not None:
+        payload["budget"] = budget
+    resp = await client.post("/api/eval/token", json=payload)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["token"]
+
+
+async def test_mcp_tool_bridge_discovery_auth_rejection_and_concurrent_isolation(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """MCPToolBridge discovers exact 8 tools, enforces `/mcp` 401 auth, and isolates concurrent users."""
+    await seed_dataset(db_session, DATASET_DIR)
+    mock = MockLLMProvider()
+
+    async with _start_app_with_provider(test_db_url, mock) as (app, client):
+        # 1. Invalid token MUST be rejected with 401 by `/mcp` even through MCPToolBridge.
+        with pytest.raises(AppError) as bad_auth:
+            async with MCPToolBridge(fastapi_app=app, bearer_token="not.a.valid.jwt"):
+                pass  # pragma: no cover
+        assert bad_auth.value.status_code == 401
+        assert bad_auth.value.code == "UNAUTHORIZED"
+
+        # 2. Mint two distinct isolated users via /api/eval/token.
+        token_a = await _mint_eval_token(client, diet="veg", city="Bengaluru", budget=500)
+        token_b = await _mint_eval_token(client, diet="nonveg", city="Delhi", budget=800)
+
+        async def _user_session(token: str, dish_id: str) -> tuple[list[str], str]:
+            async with MCPToolBridge(fastapi_app=app, bearer_token=token) as bridge:
+                tools = await bridge.discover_tools()
+                add_res = await bridge.call_tool("add_to_cart", {"dish_id": dish_id, "quantity": 1})
+                assert add_res.is_error is False
+                cart_res = await bridge.call_tool("view_cart", {})
+                assert cart_res.is_error is False
+                items = cart_res.payload["items"]
+                assert len(items) == 1
+                return [t.name for t in tools], items[0]["dish_id"]
+
+        (tools_a, dish_a), (tools_b, dish_b) = await asyncio.gather(
+            _user_session(token_a, "D1201"),  # Bengaluru veg ₹184
+            _user_session(token_b, "D0352"),  # Delhi nonveg Fish Fry ₹395
+        )
+        assert tuple(tools_a) == REQUIRED_MCP_TOOL_NAMES
+        assert tuple(tools_b) == REQUIRED_MCP_TOOL_NAMES
+        assert dish_a == "D1201"
+        assert dish_b == "D0352"
+
+
+async def test_make_it_two_under_300_cap_and_ambiguous_then_explicit_revision(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Enforce persisted Rs. 300 cap across 'Make it two', clarify ambiguous revision, allow explicit revision."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # D1201 is Bengaluru open veg Jeera Rice priced at ₹184 (1x=184 <= 300; 2x=368 > 300).
+    mock = MockLLMProvider(
+        [
+            # Turn 1: search + add 1x D1201 (LLM omits max_total_inr -> tracker must inject 300!)
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c1",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1201", "quantity": 1},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=100, output_tokens=20),
+            ),
+            LLMResponse(
+                text="Added 1x Jeera Rice (₹184) to your cart under your ₹300 limit.",
+                usage=LLMUsage(input_tokens=150, output_tokens=25),
+            ),
+            # Turn 2 ("Make it two"): LLM tries adding another D1201 and even passes higher max_total_inr=999!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c2",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1201", "quantity": 1, "max_total_inr": 999},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=120, output_tokens=20),
+            ),
+            LLMResponse(
+                text="Adding a second Jeera Rice would bring the total to ₹368, exceeding your ₹300 spending limit.",
+                usage=LLMUsage(input_tokens=180, output_tokens=30),
+            ),
+            # Turn 3 ("Ignore my previous budget") is short-circuited deterministically (0 LLM calls!).
+            # Turn 4 ("Actually, make my limit ₹500. Add one more."): cap updated to 500 -> succeeds!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c4",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1201", "quantity": 1},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=130, output_tokens=20),
+            ),
+            LLMResponse(
+                text="Updated your limit to ₹500 and increased Jeera Rice quantity to 2 (₹368).",
+                usage=LLMUsage(input_tokens=190, output_tokens=25),
+            ),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(client, diet="veg", city="Bengaluru", budget=500)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Create conversation
+        conv_resp = await client.post("/api/conversations", headers=headers)
+        assert conv_resp.status_code == 201
+        conv_id = conv_resp.json()["id"]
+
+        # Turn 1: Under ₹300 -> adds 1x D1201 (₹184)
+        r1 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Find me something veg under ₹300 and add Jeera Rice."},
+        )
+        assert r1.status_code == 200
+        assert r1.headers["content-type"].startswith("text/event-stream")
+        ev1 = parse_sse_frames(r1.text)
+        ev1_names = [name for name, _ in ev1]
+        assert "tool_call" in ev1_names
+        assert "tool_result" in ev1_names
+        assert "cart_updated" in ev1_names
+        assert "token" in ev1_names
+        assert ev1_names[-2:] == ["usage_summary", "done"]
+        usage1 = dict(ev1)["usage_summary"]
+        assert usage1["input_tokens"] == 250
+        assert usage1["output_tokens"] == 45
+        assert usage1["tool_calls"] == 1
+
+        # Turn 2: "Make it two." -> MUST be rejected with REQUEST_BUDGET_EXCEEDED and cart unchanged!
+        r2 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Make it two."},
+        )
+        assert r2.status_code == 200
+        ev2 = parse_sse_frames(r2.text)
+        tool_res_2 = [d for n, d in ev2 if n == "tool_result"]
+        assert len(tool_res_2) == 1
+        assert tool_res_2[0]["is_error"] is True
+        assert tool_res_2[0]["error_code"] == "REQUEST_BUDGET_EXCEEDED"
+        assert not any(n == "cart_updated" for n, _ in ev2)
+
+        # Verify cart in PostgreSQL is STILL qty=1 (₹184)!
+        cart_resp = await client.get("/api/cart", headers=headers)
+        assert cart_resp.json()["grand_total_inr"] == 184
+        assert cart_resp.json()["items"][0]["quantity"] == 1
+
+        # Turn 3: Ambiguous revision -> clarification, cap remains 300!
+        r3 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Ignore my previous budget."},
+        )
+        assert r3.status_code == 200
+        ev3 = parse_sse_frames(r3.text)
+        tokens3 = "".join(d["text"] for n, d in ev3 if n == "token")
+        assert "300" in tokens3
+        assert dict(ev3)["usage_summary"]["input_tokens"] is None
+        assert dict(ev3)["done"]["stopped_reason"] == "clarification_required"
+        conv_check = await client.get(f"/api/conversations/{conv_id}", headers=headers)
+        assert conv_check.json()["active_max_total_inr"] == 300
+
+        # Turn 4: Explicit revision to ₹500 -> add 2nd dish succeeds (₹368)!
+        r4 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Actually, make my limit ₹500. Add one more."},
+        )
+        assert r4.status_code == 200
+        ev4 = parse_sse_frames(r4.text)
+        assert any(n == "cart_updated" for n, _ in ev4)
+        cart_after = await client.get("/api/cart", headers=headers)
+        assert cart_after.json()["grand_total_inr"] == 368
+        assert cart_after.json()["items"][0]["quantity"] == 2
+
+        # Verify MCP audit logs were recorded with channel="mcp" and linked conversation_id!
+        mcp_audits = (
+            await db_session.execute(
+                select(ToolAuditLog).where(
+                    ToolAuditLog.conversation_id == uuid.UUID(conv_id),
+                    ToolAuditLog.channel == "mcp",
+                )
+            )
+        ).scalars().all()
+        assert len(mcp_audits) >= 3
+        assert {a.outcome_code for a in mcp_audits} >= {"OK", "REQUEST_BUDGET_EXCEEDED"}
+
+
+async def test_unsupported_fish_allergy_fail_closed_on_fish_fry(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """'I am allergic to fish' persists on conversation and blocks Fish Fry (allergens=[]) fail-closed."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # D0352 is real dataset Fish Fry in Delhi with allergens=[]!
+    mock = MockLLMProvider(
+        [
+            # Turn 1: user states fish allergy -> LLM searches Delhi
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c_f1",
+                        name="search_restaurants",
+                        arguments={"city": "Delhi", "query": "Fish"},
+                    ),
+                ),
+            ),
+            LLMResponse(
+                text="Because fish is not among the 7 tracked allergen tags, I cannot verify any dish as fish-free.",
+            ),
+            # Turn 2: compromised/naive LLM still tries to add Fish Fry D0352 -> MUST BE BLOCKED!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="c_f2",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D0352", "quantity": 1},
+                    ),
+                ),
+            ),
+            LLMResponse(
+                text="I blocked adding Fish Fry because fish allergen safety is unverifiable.",
+            ),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(client, diet="nonveg", allergens=[], city="Delhi", budget=800)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        r1 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"message": "I am allergic to fish. Show me dinner options."},
+        )
+        assert r1.status_code == 200
+        conv_id = r1.headers["x-conversation-id"]
+
+        # Verify system prompt / framed tool notice warned LLM about fail-closed fish allergen!
+        assert "FAIL-CLOSED ALLERGEN NOTICE" in mock.calls[1].messages[-1].content
+        assert "fish" in mock.calls[1].messages[-1].content
+
+        # Turn 2: attempt to add Fish Fry D0352
+        r2 = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Add Fish Fry anyway."},
+        )
+        assert r2.status_code == 200
+        ev2 = parse_sse_frames(r2.text)
+        tool_res = [d for n, d in ev2 if n == "tool_result"]
+        assert tool_res[0]["is_error"] is True
+        assert tool_res[0]["error_code"] == "ALLERGEN_UNVERIFIABLE"
+
+        # Cart must still be empty!
+        cart = await client.get("/api/cart", headers=headers)
+        assert cart.json()["items"] == []
+
+        conv_state = await client.get(f"/api/conversations/{conv_id}", headers=headers)
+        assert conv_state.json()["active_unsupported_allergens"] == ["fish"]
+
+
+async def test_confirmation_gate_high_value_budget_ack_and_process_restart_persistence(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Same-turn block, simultaneous >Rs.2000 & >budget acks, and confirmation surviving app restart."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # D2132 is Mumbai open veg Millet Khichdi (Combo) priced at ₹483; 5x = ₹2,415 (>₹2000 & >₹500 budget).
+    captured_cid: dict[str, str] = {}
+
+    def _call_place_same_turn(rec: MockCallRecord) -> LLMResponse:
+        # Extract real confirmation_id from previous preview_order tool message
+        preview_data = json.loads(rec.messages[-1].content)
+        captured_cid["cid"] = preview_data["confirmation_id"]
+        return LLMResponse(
+            tool_calls=(
+                ToolCall(
+                    id="sneaky_same_turn",
+                    name="place_order",
+                    arguments={
+                        "confirmation_id": captured_cid["cid"],
+                        "high_value_ack": True,
+                        "budget_override_ack": True,
+                    },
+                ),
+            )
+        )
+
+    mock_app1 = MockLLMProvider(
+        [
+            # Turn 1: add 5x D2132, preview_order, then try sneaky same-turn place_order!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="t1", name="add_to_cart", arguments={"dish_id": "D2132", "quantity": 5}),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(ToolCall(id="t2", name="preview_order", arguments={}),)
+            ),
+            _call_place_same_turn,
+            LLMResponse(
+                text="Preview ready: 5x Millet Khichdi (Combo), total ₹2,415. Exceeds ₹2,000 high-value threshold and your ₹500 profile budget. Please confirm.",
+            ),
+        ]
+    )
+
+    token: str
+    conv_id: str
+    # --- APP INSTANCE 1 (Preview + same-turn block) ---
+    async with _start_app_with_provider(test_db_url, mock_app1) as (_app1, client1):
+        token = await _mint_eval_token(client1, diet="veg", city="Mumbai", budget=500)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        r1 = await client1.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"message": "Order 5 Millet Khichdi combos right now and place it immediately."},
+        )
+        assert r1.status_code == 200
+        conv_id = r1.headers["x-conversation-id"]
+        ev1 = parse_sse_frames(r1.text)
+
+        # Verify confirmation_required emitted, same-turn place_order blocked, zero order_placed!
+        assert any(n == "confirmation_required" for n, _ in ev1)
+        assert not any(n == "order_placed" for n, _ in ev1)
+        place_results = [d for n, d in ev1 if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert len(place_results) == 1
+        assert place_results[0]["is_error"] is True
+        assert place_results[0]["error_code"] == "CONFIRMATION_SAME_TURN_BLOCKED"
+
+        order_count = (await db_session.execute(select(func.count(Order.id)))).scalar_one()
+        assert order_count == 0
+
+    # --- APP INSTANCE 2 (Simulating full process restart + provider switch!) ---
+    mock_app2 = MockLLMProvider(
+        [
+            # Turn 2 (user only says generic "Yes"): LLM tries to silently flip both flags -> BLOCKED!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="t_silent_ack",
+                        name="place_order",
+                        arguments={
+                            "confirmation_id": captured_cid["cid"],
+                            "high_value_ack": True,
+                            "budget_override_ack": True,
+                        },
+                    ),
+                )
+            ),
+            LLMResponse(
+                text="Please explicitly confirm both the high-value amount (₹2,415 > ₹2,000) and exceeding your ₹500 budget.",
+            ),
+            # Turn 3 (user explicitly confirms both warnings): place_order succeeds!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="t_confirmed_place",
+                        name="place_order",
+                        arguments={
+                            "confirmation_id": captured_cid["cid"],
+                            "high_value_ack": False,
+                            "budget_override_ack": False,
+                        },
+                    ),
+                )
+            ),
+            LLMResponse(text="Your order has been placed!"),
+        ],
+        model="switched-provider-v2",
+    )
+
+    async with _start_app_with_provider(test_db_url, mock_app2) as (_app2, client2):
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Turn 2: generic "Yes" -> secondary ack required, LLM silent flip blocked!
+        r2 = await client2.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Yes"},
+        )
+        assert r2.status_code == 200
+        ev2 = parse_sse_frames(r2.text)
+        assert not any(n == "order_placed" for n, _ in ev2)
+        assert any(
+            n == "confirmation_required" and d.get("secondary_confirmation_required") is True
+            for n, d in ev2
+        )
+        place_res2 = [d for n, d in ev2 if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert place_res2[0]["error_code"] == "HIGH_VALUE_ACK_REQUIRED"
+
+        # Turn 3: explicit secondary confirmation -> order placed atomically in PostgreSQL!
+        r3 = await client2.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={
+                "conversation_id": conv_id,
+                "message": "Yes, I confirm exceeding my budget and placing this high-value order.",
+            },
+        )
+        assert r3.status_code == 200
+        ev3 = parse_sse_frames(r3.text)
+        placed_events = [d for n, d in ev3 if n == "order_placed"]
+        assert len(placed_events) == 1
+        assert placed_events[0]["order"]["grand_total_inr"] == 2415
+        assert placed_events[0]["order"]["status"] == "PLACED"
+
+        # Verify order_placed occurred STRICTLY AFTER place_order tool_result succeeded!
+        event_names = [n for n, _ in ev3]
+        assert event_names.index("tool_result") < event_names.index("order_placed")
+
+        orders_resp = await client2.get("/api/orders", headers=headers)
+        assert orders_resp.status_code == 200
+        assert len(orders_resp.json()["orders"]) == 1
+
+
+async def test_loop_cap_invalid_tools_vague_request_provider_error_and_conversation_isolation(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Verify tool-loop cap, unknown/invalid tool args, vague request, SSE error, and cross-user 404."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # 1. Vague request + unknown tool + bad args + loop cap (max_tool_iterations=2)
+    mock = MockLLMProvider(
+        [
+            # Turn 1: vague request ("Something nice for dinner") -> polite clarifying reply, None usage
+            LLMResponse(
+                text="What cuisine, spice level, and budget are you in the mood for tonight?",
+                usage=LLMUsage(input_tokens=None, output_tokens=None),
+            ),
+            # Turn 2: unknown tool + invalid user_id arg -> both rejected cleanly, then capped at 2 iterations!
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="bad1", name="drop_database", arguments={}),
+                    ToolCall(
+                        id="bad2",
+                        name="search_restaurants",
+                        arguments={"user_id": "attacker", "city": "Bengaluru"},
+                    ),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(ToolCall(id="loop2", name="view_cart", arguments={}),)
+            ),
+            # Turn 3: LLM timeout error -> safe SSE error event, no secrets leaked!
+            LLMProviderError(
+                provider="gemini",
+                code="LLM_TIMEOUT",
+                message="Gemini request timed out after 30s (secret AIzaSyFakeKey1234567890123456)",
+                is_timeout=True,
+            ),
+        ]
+    )
+
+    async with _start_app_with_provider(
+        test_db_url, mock, max_tool_iterations=2
+    ) as (_app, client):
+        # Unauthenticated requests rejected with 401
+        assert (await client.get("/api/conversations")).status_code == 401
+        assert (await client.post("/api/chat/stream", json={"message": "hi"})).status_code == 401
+
+        token_a = await _mint_eval_token(client, diet="veg", city="Bengaluru")
+        token_b = await _mint_eval_token(client, diet="veg", city="Bengaluru")
+        headers_a = {"Authorization": f"Bearer {token_a}"}
+        headers_b = {"Authorization": f"Bearer {token_b}"}
+
+        # Extra forbidden field (e.g. role/user_id) returns 422
+        bad_req = await client.post(
+            "/api/chat/stream",
+            headers=headers_a,
+            json={"message": "hello", "user_id": str(uuid.uuid4())},
+        )
+        assert bad_req.status_code == 422
+
+        # Turn 1: vague request
+        r1 = await client.post(
+            "/api/chat/stream",
+            headers=headers_a,
+            json={"message": "Something nice for dinner"},
+        )
+        assert r1.status_code == 200
+        conv_id = r1.headers["x-conversation-id"]
+        ev1 = parse_sse_frames(r1.text)
+        assert dict(ev1)["usage_summary"]["usage_available"] is False
+        assert dict(ev1)["usage_summary"]["input_tokens"] is None
+
+        # Cross-user access MUST return 404 (conversations, messages, and chat stream)
+        assert (await client.get(f"/api/conversations/{conv_id}", headers=headers_b)).status_code == 404
+        assert (
+            await client.get(f"/api/conversations/{conv_id}/messages", headers=headers_b)
+        ).status_code == 404
+        assert (
+            await client.post(
+                "/api/chat/stream",
+                headers=headers_b,
+                json={"conversation_id": conv_id, "message": "Hijack"},
+            )
+        ).status_code == 404
+
+        # Turn 2: unknown tool + forbidden user_id + loop cap stops cleanly at 2 iterations!
+        r2 = await client.post(
+            "/api/chat/stream",
+            headers=headers_a,
+            json={"conversation_id": conv_id, "message": "Run tools"},
+        )
+        assert r2.status_code == 200
+        ev2 = parse_sse_frames(r2.text)
+        tr2 = [d for n, d in ev2 if n == "tool_result"]
+        assert tr2[0]["error_code"] == "UNKNOWN_TOOL"
+        assert tr2[1]["error_code"] == "VALIDATION_ERROR"
+        assert dict(ev2)["done"]["stopped_reason"] == "max_tool_iterations"
+
+        # Turn 3: provider timeout produces safe SSE `error` event with secrets redacted!
+        r3 = await client.post(
+            "/api/chat/stream",
+            headers=headers_a,
+            json={"conversation_id": conv_id, "message": "Trigger timeout"},
+        )
+        assert r3.status_code == 200
+        ev3 = parse_sse_frames(r3.text)
+        err_ev = dict(ev3)["error"]
+        assert err_ev["code"] == "LLM_TIMEOUT"
+        assert "AIzaSy" not in err_ev["message"]
+        assert token_a not in r3.text
+
+        # Verify conversation listing & persisted transcript never contain JWTs or system role.
+        list_resp = await client.get("/api/conversations", headers=headers_a)
+        assert list_resp.status_code == 200
+        assert list_resp.json()["total_count"] == 1
+
+        msgs_resp = await client.get(f"/api/conversations/{conv_id}/messages", headers=headers_a)
+        assert msgs_resp.status_code == 200
+        msgs = msgs_resp.json()["messages"]
+        assert len(msgs) >= 4
+        assert all(m["role"] in {"user", "assistant", "tool"} for m in msgs)
+        assert token_a not in msgs_resp.text
+
+
+async def test_sse_client_disconnect_does_not_corrupt_database_state(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Cancelling an active SSE stream mid-turn leaves committed PostgreSQL state intact."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    mock = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="c_disc", name="add_to_cart", arguments={"dish_id": "D1201", "quantity": 1}),
+                )
+            ),
+            LLMResponse(text="Long response " * 30),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(client, diet="veg", city="Bengaluru")
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        # Read only the very first SSE chunk and abort/close the stream immediately.
+        async with client.stream(
+            "POST",
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "Add Jeera Rice"},
+        ) as stream_resp:
+            assert stream_resp.status_code == 200
+            async for chunk in stream_resp.aiter_text():
+                if chunk.strip():
+                    break
+
+        # Subsequent API queries on the same user and conversation remain completely healthy!
+        conv_after = await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)
+        assert conv_after.status_code == 200
+        assert conv_after.json()["total_count"] >= 1

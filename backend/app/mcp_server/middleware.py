@@ -19,8 +19,10 @@ from typing import Any
 
 from fastapi import FastAPI, status
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from sqlalchemy import select
 from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
+import uuid
 
 from app.core.errors import AppError
 from app.core.security import extract_bearer_token, resolve_authenticated_user
@@ -29,6 +31,7 @@ from app.mcp_server.context import (
     reset_mcp_context,
     set_mcp_context,
 )
+from app.models.conversation import Conversation
 
 logger = logging.getLogger(__name__)
 
@@ -273,12 +276,33 @@ class MCPSecurityASGIApp:
 
             effective_receive = _replay_receive
 
-        # 6. Bind request-scoped ContextVar and guarantee reset in finally.
+        # 6. Optional verified conversation_id header for agent-originated MCP audit linkage.
+        verified_conversation_id: uuid.UUID | None = None
+        raw_conv_header = _get_header(scope, b"x-twiggy-conversation-id")
+        if raw_conv_header:
+            try:
+                candidate_cid = uuid.UUID(raw_conv_header.strip())
+            except ValueError:
+                candidate_cid = None
+            if candidate_cid is not None:
+                async with session_factory() as conv_session:
+                    owned_cid = (
+                        await conv_session.execute(
+                            select(Conversation.id).where(
+                                Conversation.id == candidate_cid,
+                                Conversation.user_id == user.id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    verified_conversation_id = owned_cid
+
+        # 7. Bind request-scoped ContextVar and guarantee reset in finally.
         ctx = MCPRequestContext(
             user_id=user.id,
             session_factory=session_factory,
             settings=settings,
             clock=getattr(self._app.state, "clock", None),
+            conversation_id=verified_conversation_id,
         )
         ctx_token = set_mcp_context(ctx)
         try:

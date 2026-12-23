@@ -75,6 +75,17 @@ class Settings(BaseSettings):
     mcp_rate_limit_requests: int = Field(default=300, ge=1, le=100_000)
     mcp_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
 
+    # Genie AI agent & configurable LLM providers (Gemini default)
+    llm_provider: str = Field(default="gemini")
+    gemini_api_key: str = Field(default="")
+    gemini_model: str = Field(default="gemini-helium")
+    openai_api_key: str = Field(default="")
+    openai_model: str = Field(default="gpt-4o-mini")
+    anthropic_api_key: str = Field(default="")
+    anthropic_model: str = Field(default="claude-3-5-haiku-latest")
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    agent_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

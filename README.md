@@ -14,16 +14,16 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 
 ## 2. Technology Choices & Project Structure
 
-| Layer | Stack (Phase 4 / M3 Complete) |
+| Layer | Stack (Phase 5A / M4A Complete) |
 |---|---|
-| **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS *(M1 `/register`, `/login`, `/profile` + `HttpOnly` cookie BFF verified; `0` npm vulnerabilities; no commerce/Genie UI built yet)* |
-| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `mcp==1.30.0`, `uv` *(Phase 1 + M1 + M2 + Core M5 + M3 `/mcp` Streamable HTTP verified)* |
-| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Phase 1–4 verified in Docker PG `16.16`; no new migrations needed since `0002_fix_order_cascade_fks`)* |
+| **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS *(M1 `/register`, `/login`, `/profile` + `HttpOnly` cookie BFF verified; `0` npm vulnerabilities; Genie chat/commerce UI deferred to M4B)* |
+| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `mcp==1.30.0`, `google-genai==3.12.0`, `uv` *(Phase 1 + M1 + M2 + M3 `/mcp` + M4A Safe Genie Agent Backend verified)* |
+| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Migrations `0001` -> `0002` -> `0003_add_conversation_gate_state` verified with zero drift)* |
 | **MCP Server** | Official MCP Python SDK (`mcp==1.30.0`), stateless Streamable HTTP transport mounted directly at `/mcp` (zero 307 redirects), per-request Bearer JWT auth, `ContextVar` isolation, 8 strictly typed tools, 64 KB body limit, rate limiting & `tool_audit_logs` *(Completed & Verified)* |
-| **AI Agent** | Configurable `LLMProvider` (Gemini / OpenAI / Anthropic / Mock), native tool calling via `/mcp` *(Not Implemented — Phase 5 / M4)* |
-| **Infrastructure** | Docker (`29.7.2`), Docker Compose (`v5.3.1`), Server-Sent Events (SSE) *(All 3 containers built, started, and verified healthy for M1)* |
+| **AI Agent** | Configurable `LLMProvider` (`GeminiProvider` default on `gemini-helium` via `google-genai==3.12.0` Interactions API, `OpenAIProvider`, `AnthropicProvider`, `MockLLMProvider`), native tool calling strictly via `MCPToolBridge` -> `/mcp`, `CatalogDataFramer`, PostgreSQL-persisted `ConstraintTracker` & `ConfirmationGate`, `/api/conversations*` & `/api/chat/stream` SSE *(M4A Backend Completed & Verified; M4B UI Pending)* |
+| **Infrastructure** | Docker (`29.7.2`), Docker Compose (`v5.3.1`), Server-Sent Events (SSE) *(All 3 containers built, started, and verified healthy through M4A)* |
 
-### Repository Layout (Phase 4 Complete — M1, M2 + Core M5, M3)
+### Repository Layout (Phase 5A Complete — M1, M2, M3, M4A & M5 Guardrails)
 ```text
 .
 ├── .env.example
@@ -54,28 +54,35 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │   │   ├── script.py.mako
 │   │   └── versions/
 │   │       ├── 0001_initial_schema.py
-│   │       └── 0002_fix_order_cascade_fks.py
+│   │       ├── 0002_fix_order_cascade_fks.py
+│   │       └── 0003_add_conversation_gate_state.py
 │   ├── app/
-│   │   ├── main.py               # create_app() factory, lifespan (DB + MCP), /health, REST + /mcp
+│   │   ├── main.py               # create_app() factory, lifespan (DB + MCP), /health, REST, /mcp, SSE
 │   │   ├── core/                 # config.py, constants.py, db.py, errors.py, logging.py, rate_limit.py, security.py
 │   │   ├── models/               # 13 SQLAlchemy 2.0 async ORM models
-│   │   ├── schemas/              # auth.py, eval_auth.py, profile.py, catalog.py, cart.py, order.py
+│   │   ├── schemas/              # auth.py, eval_auth.py, profile.py, catalog.py, cart.py, order.py, chat.py
 │   │   ├── services/             # auth_service.py, eval_auth_service.py, profile_service.py,
 │   │   │                         # safety_service.py, eta_service.py, catalog_service.py,
 │   │   │                         # cart_service.py, lifecycle_service.py, order_service.py
-│   │   ├── api/                  # deps.py, auth.py, eval_auth.py, profile.py, restaurants.py, cart.py, orders.py
+│   │   ├── api/                  # deps.py, auth.py, eval_auth.py, profile.py, restaurants.py, cart.py,
+│   │   │                         # orders.py, conversations.py, chat.py
 │   │   ├── mcp_server/           # context.py, schemas.py, audit.py, server.py, middleware.py
+│   │   ├── agent/                # mcp_bridge.py, sanitizer.py, constraint_tracker.py, confirmation_gate.py,
+│   │   │   │                     # prompts.py, orchestrator.py
+│   │   │   └── providers/        # base.py, gemini.py, openai.py, anthropic.py, mock.py, factory.py
 │   │   └── seed/load_dataset.py  # Idempotent JSON dataset seeder
 │   └── tests/
 │       ├── conftest.py
 │       ├── unit/                 # test_security.py, test_safety_service.py, test_eta_service.py,
-│       │                         # test_order_snapshot_hash.py
+│       │                         # test_order_snapshot_hash.py, test_agent_providers.py,
+│       │                         # test_constraint_tracker.py, test_confirmation_gate.py
 │       ├── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py,
 │       │                         # test_auth.py, test_eval_token.py, test_profile_addresses.py,
 │       │                         # test_catalog_api.py, test_cart_api.py, test_order_lifecycle.py
 │       ├── concurrency/          # test_cart_concurrency.py, test_order_concurrency.py
 │       ├── mcp/                  # test_mcp_protocol.py
-│       └── security/             # test_threats_mcp.py
+│       ├── agent/                # test_agent_orchestrator.py
+│       └── security/             # test_threats_mcp.py, test_prompt_injection.py
 └── frontend/
     ├── .dockerignore
     ├── Dockerfile
@@ -233,6 +240,24 @@ npm run typecheck && npm run build && npm audit
               tools = (await session.list_tools()).tools  # 8 tools
   ```
 
+### Phase 5A (M4A) Implemented Safe Genie AI Agent Backend
+- **Configurable Provider-Neutral LLM Layer (`backend/app/agent/providers/`)**:
+  - `LLMProvider` abstraction supporting system instructions, conversation history, live MCP tool schema conversion (never maintaining a duplicate tool list), multi-tool calling, continuation after tool results, timeouts, secret redaction (`redact_secrets`), and exact provider-reported usage (`input_tokens`/`output_tokens` strictly `None` when omitted — never estimated).
+  - **Default Provider**: `GeminiProvider` (`LLM_PROVIDER=gemini`, `GEMINI_MODEL=gemini-helium`, `GEMINI_API_KEY`) backed by the official `google-genai==3.12.0` Interactions API (`store=False`, `usage.total_input_tokens` / `usage.total_output_tokens`).
+  - **Additional Adapters**: `OpenAIProvider` (`LLM_PROVIDER=openai`, `OPENAI_MODEL`, `OPENAI_API_KEY`), `AnthropicProvider` (`LLM_PROVIDER=anthropic`, `ANTHROPIC_MODEL`, `ANTHROPIC_API_KEY`), and deterministic zero-network `MockLLMProvider` (`LLM_PROVIDER=mock` or `app.state.llm_provider` for tests).
+- **Authenticated `MCPToolBridge` (`backend/app/agent/mcp_bridge.py`)**:
+  - Connects the Genie agent exclusively to `/mcp` using the official MCP Python client SDK (`streamable_http_client` + `ClientSession`) over in-process `httpx.ASGITransport`, forwarding the caller's Bearer JWT (plus verified `X-Twiggy-Conversation-Id` for MCP audit attribution) without exposing the token to the LLM or calling `CatalogService`/`CartService`/`OrderService` directly.
+- **`CatalogDataFramer` (`backend/app/agent/sanitizer.py`)**:
+  - Preserves raw catalog fields inside valid JSON while escaping `<` / `>` (`\u003c` / `\u003e`) inside per-call nonce-delimited `<untrusted_catalog_data tool="..." nonce="...">` blocks, detects prompt-injection directives across all **8 real injected dataset restaurants** (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`, `0` false positives across the 112 clean restaurants), and writes `INJECTION_DETECTED` telemetry to PostgreSQL `tool_audit_logs` (`channel="agent"`).
+- **PostgreSQL-Persisted `ConstraintTracker` (`backend/app/agent/constraint_tracker.py`)**:
+  - Deterministically parses unambiguous INR spending caps, persists `conversations.active_max_total_inr` and `conversations.active_unsupported_allergens`, injects/clamps `max_total_inr` (`min(llm, active)`) on `add_to_cart` and `preview_order`, preserves active caps across `"Make it two"` / `"Show me more options"`, requests explicit clarification on ambiguous revisions (`"ignore my previous budget"`), accepts explicit numerical revisions (`"Actually, make my limit ₹500"`), and fail-closes cart/order mutations (`ALLERGEN_UNVERIFIABLE`) when unsupported allergens (e.g. `fish`) are active.
+- **PostgreSQL-Persisted `ConfirmationGate` (`backend/app/agent/confirmation_gate.py`, migration `0003_add_conversation_gate_state.py`)**:
+  - Persists gate state in `conversations.confirmation_gate_state`, `last_preview_turn_id`, and `active_confirmation_id` (surviving process restarts and LLM provider switches).
+  - Hard-blocks same-turn `preview_order` + `place_order` (`CONFIRMATION_SAME_TURN_BLOCKED`), rejects forged/mismatched `confirmation_id`s and ambiguous/modifying replies (`CONFIRMATION_AMBIGUOUS`), and enforces explicit user acknowledgments for high-value (`> ₹2,000`) and profile-budget (`> users.budget_inr`) overrides — including simultaneous warnings — preventing the LLM from silently setting ack flags.
+- **Conversation Persistence & SSE Chat API (`backend/app/api/{conversations,chat}.py`, `backend/app/agent/orchestrator.py`)**:
+  - Authenticated `POST /api/conversations`, `GET /api/conversations`, `GET /api/conversations/{conversation_id}`, `GET /api/conversations/{conversation_id}/messages` (`404` on cross-user access; `role != 'system'`; secret-redacted metadata).
+  - Authenticated `POST /api/chat/stream` (`extra="forbid"`, bounded `AGENT_MAX_TOOL_ITERATIONS=8`, W3C `text/event-stream` SSE) emitting `token`, `tool_call`, `tool_result`, `cart_updated`, `confirmation_required`, `order_placed` (strictly post-success), `usage_summary`, `error`, and `done`, with clean disconnect handling.
+
 ---
 
 ## 3. Dataset Information
@@ -295,8 +320,8 @@ Following an independent Phase 0 technical review, all five project documents we
 | **M1: Auth, User Profiles & `POST /api/eval/token`** | **Completed & Verified** | Argon2id password hashing, HS256 JWT (`sub`/`iss`/`iat`/`exp`/`jti`), live DB user reload, `POST /api/auth/{register,login}`, `GET /api/auth/me`, mandatory `POST /api/eval/token` (feature flag, `<=120m` TTL, per-IP rate limit, `eggetarian`, city-centroid address, unsupported allergens), `GET/PUT /api/profile`, `CRUD /api/profile/addresses` (row-locked single-default invariant, 404 cross-user isolation), Next.js `/register`, `/login`, `/profile` with `HttpOnly` cookie BFF, and `39/39` pytest tests passing against PostgreSQL `16.16`. |
 | **M2 + Core M5 (Phase 3): Commerce API, Unified ETA, Safety Guardrails & Order Lifecycle** | **Completed & Verified (Phases 3A, 3B & 3C Complete)** | **3A**: `SafetyGuardrailService`, `ETAService`, `GET /api/restaurants` (8 filters), `GET /api/restaurants/{id}/menu`. **3B**: Persistent single-restaurant cart, hard `max_total_inr`, live safety, row-locked concurrency, confirmation invalidation. **3C**: `POST /api/orders/preview`, canonical SHA-256 snapshot hashing, 5-min single-use `confirmation_id`, `POST /api/orders` (ACID + 10-way concurrent race verified), `GET /api/orders`, `GET /api/orders/{id}`, deterministic lifecycle (`15s`/`30s`/`60s`/`90s`), and `POST /api/orders/{id}/cancel` (`PLACED`/`ACCEPTED` only). **`191/191` pytest tests passing against PostgreSQL `16.16`**. |
 | **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Completed & Verified** | Official `mcp==1.30.0` Python SDK stateless Streamable HTTP server mounted directly at `/mcp`; per-request Bearer JWT auth (standard login & `/api/eval/token`), `ContextVar` concurrency isolation, exact 8 typed tools delegating to M2 domain services, `additionalProperties=false`, 64 KB body cap (`413`), rate limiting (`429`), structured error codes, and isolated `tool_audit_logs` persistence. **`197/197` pytest tests + live TCP Streamable HTTP smoke test passing against PostgreSQL `16.16`**. |
-| **M4: Genie AI Agent & Next.js Web UI** | **Not Implemented** | M1 auth/profile pages only; Genie agent & commerce UI scheduled for Phase 5. |
-| **M5: Backend-Enforced Safety Guardrails** | **Core Backend Guardrails Complete (Phase 3); Agent Gate Deferred to Phase 5** | All backend domain/REST guardrails verified (allergens, fail-closed unsupported/`NULL`, diet/Jain, closed/unavailable, `max_total_inr`, profile budget & `>₹2,000` acks, 5-min single-use snapshot-bound confirmations, 10-way concurrency, cancellation window). Agent-layer `ConfirmationGate` & `CatalogDataFramer` scheduled for Phase 5. |
+| **M4: Genie AI Agent & Next.js Web UI** | **In Progress (M4A Backend Complete & Verified; M4B UI Not Implemented)** | **M4A Complete**: Provider-neutral LLM layer (`GeminiProvider` default on `gemini-helium` via `google-genai==3.12.0`, `OpenAIProvider`, `AnthropicProvider`, `MockLLMProvider`), authenticated `MCPToolBridge` -> `/mcp`, `CatalogDataFramer`, PostgreSQL-persisted `ConstraintTracker` & `ConfirmationGate` (`0003_add_conversation_gate_state`), `/api/conversations*`, and `/api/chat/stream` SSE. **`236/236` pytest tests passing against PostgreSQL `16.16`**. **M4B Not Implemented**: Next.js Genie chat UI, live cart panel, tool trace drawer, and order tracker UI. |
+| **M5: Backend-Enforced Safety Guardrails** | **Completed & Verified (Backend Domain + MCP + Agent Gate Layers)** | All backend domain/MCP guardrails (Phase 3/4) AND agent-layer `ConfirmationGate`, `ConstraintTracker`, and `CatalogDataFramer` (Phase 5A) verified against PostgreSQL `16.16`, including all 8 real prompt-injected dataset restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`). |
 | **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Not Implemented** | Scheduled for Phase 6. |
 | **Bonus Features (Voice, Hinglish, External MCP Kit)** | **Not Implemented** | Deferred until M1–M6 pass all acceptance criteria. |
 
@@ -336,6 +361,9 @@ Following an independent Phase 0 technical review, all five project documents we
 | 28 | Phase 3B verification: rebuilt & started `-p twiggy-p1-verify`, confirmed `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `tests/integration/test_cart_api.py` & `tests/concurrency/test_cart_concurrency.py`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP Cart API smoke checks on `:18000` (empty cart, add under ₹300 cap, over-cap `REQUEST_BUDGET_EXCEEDED`, `PATCH` exceeding profile `budget_inr=300` without hard block, cross-restaurant `409`, failed `replace_cart` on `R013` preserving original cart, peanut `ALLERGEN_BLOCKED`, successful `replace_cart`, item delete, cart clear) & `:13000` routes, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`164 passed in 17.40s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; all 5 real PostgreSQL concurrency tests passed; frontend `tsc --noEmit` & `next build` (`796ms`, 13 routes) passed with `0` npm vulnerabilities; all live HTTP smoke checks passed with clean container logs. |
 | 29 | Phase 3C verification: rebuilt & started `-p twiggy-p1-verify`, verified `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `test_order_snapshot_hash.py`, `test_order_lifecycle.py`, and 10-way concurrent `test_order_concurrency.py`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP smoke checks on `:18000` (`preview` -> `place` -> replay `409` -> cart cleared -> `track`/`list` -> `cancel` -> repeat `409`, plus simultaneous `>₹2,000` & profile-budget ack gating for ₹2,176) & `:13000` routes, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`191 passed in 33.95s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; 10-way concurrent `place_order` produced strictly 1 order & 9 clean `409`s; frontend `tsc --noEmit` & `next build` (`684ms`, 13 routes) passed with `0` npm vulnerabilities; live HTTP smoke checks passed with clean logs. |
 | 30 | Phase 4 (M3) install & verification: `cd backend && uv add "mcp>=1.9.0,<2.0.0"` (`mcp==1.30.0`), rebuilt & started `-p twiggy-p1-verify`, verified `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `tests/mcp/test_mcp_protocol.py` & `tests/security/test_threats_mcp.py`), ran live TCP Streamable HTTP MCP client smoke test against `http://127.0.0.1:18000/mcp` (unauth `401`, `>64 KB` `413`, `initialize`, `tools/list` 8 tools, full 8-tool workflow + `ALLERGEN_BLOCKED` + verified 9 rows in `tool_audit_logs`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`197 passed in 41.83s`**, `0` failures, `0` errors, `0` warnings against PostgreSQL `16.16`; live TCP Streamable HTTP MCP client verified end-to-end against Docker `:18000/mcp`; frontend `tsc --noEmit` & `next build` (`709ms`, 13 routes) passed with `0` npm vulnerabilities. |
+| 31 | Phase 5A (M4A) install & Alembic upgrade: `cd backend && uv add "google-genai>=1.10.0"` (`google-genai==3.12.0`), created additive migration `0003_add_conversation_gate_state.py`, started PostgreSQL `16.16` in `-p twiggy-p1-verify`, ran `alembic current` (`0002_fix_order_cascade_fks`), `alembic upgrade head` (`0002 -> 0003`), `alembic check`, and verified `120` restaurants / `3,000` dishes preserved | Succeeded (`exit 0`). Upgraded `twiggy_genie` in-place `0002 -> 0003` with zero data loss; `alembic check` reported `No new upgrade operations detected.`; `120` restaurants & `3,000` dishes preserved. |
+| 32 | Phase 5A (M4A) full backend pytest suite against PostgreSQL `16.16`: `cd backend && TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` | Succeeded (`exit 0`). **`236 passed in 58.68s`**, `0` failures, `0` skipped, `0` errors, `0` warnings (after fixing `MCPToolBridge` 401 teardown unwrapping, `"don't want to spend more than"` regex, and test order-list response assertion). |
+| 33 | Phase 5A (M4A) frontend regression & live Docker SSE smoke verification: `cd frontend && npm run typecheck && npm run build && npm audit`, rebuilt `-p twiggy-p1-verify` (`backend` & `frontend` images), verified `/health` `200`, `/api/conversations` (`401` unauth, `201`/`200` auth), `/api/chat/stream` (`401` unauth, `422` extra `user_id`, live W3C `text/event-stream` SSE returning `error` `LLM_NOT_CONFIGURED` + `usage_summary` + `done` with zero secret leak and persisted `active_max_total_inr=300`), frontend `/login` `200`, and `docker compose -p twiggy-p1-verify stop` | Succeeded (`exit 0`). Frontend `tsc --noEmit` & `next build` (`756ms`, 13 routes) passed with **`found 0 vulnerabilities`**; Docker stack healthy & live SSE smoke check passed; stopped cleanly preserving volumes. |
 
 ---
 
@@ -347,23 +375,27 @@ Following an independent Phase 0 technical review, all five project documents we
 - Primary key uniqueness (`R001`–`R120`, `D0001`–`D3000`, intent IDs `1`–`40`): **PASS**
 - Null/empty-string check across all required dataset columns: **PASS (0 nulls)**
 
-### Phase 1 + M1 + M2 + Core M5 + M3 Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
-- **Total**: **197 passed, 0 failed, 0 skipped, 0 errors, 0 warnings (`41.83s`)**
-  - **M3 MCP Protocol, Auth, E2E Workflow & Audit Tests (`tests/mcp/test_mcp_protocol.py`, 4/4 PASS)**: Official `streamable_http_client` + `ClientSession` `initialize` & `tools/list` proving strictly `8` exact tools with `additionalProperties=false` and zero `user_id`/`price`/`bypass_safety` inputs; full 8-tool workflow starting from `POST /api/eval/token` through `search_restaurants -> get_menu -> add_to_cart -> view_cart -> preview_order -> place_order -> track_order -> cancel_order` with authoritative PostgreSQL table & `tool_audit_logs` assertions; auth rejection (`401` on missing/malformed/wrong-sig/expired/deleted-user tokens across `POST`/`GET`/`DELETE`), standard login & eval token acceptance, and 8-way interleaved concurrent 2-user `ContextVar` isolation; audit-write failure isolation proving a broken audit DB write cannot roll back a committed `place_order`.
-  - **M3 Adversarial MCP Security & Guardrail Parity Tests (`tests/security/test_threats_mcp.py`, 2/2 PASS)**: Direct MCP bypass blocks (`ALLERGEN_BLOCKED`, `ALLERGEN_UNVERIFIABLE` on `fish`/`Fish Fry`, `DIET_BLOCKED`, `RESTAURANT_CLOSED` on `R013`, `REQUEST_BUDGET_EXCEEDED`, `HIGH_VALUE_ACK_REQUIRED`, `BUDGET_EXCEEDED_ACK_REQUIRED`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED` persisted, `CONFIRMATION_ALREADY_USED`, cross-user cart/confirmation/order isolation); malformed JSON & unquoted `NaN`/`Infinity` (`400 INVALID_JSON`), invalid JSON-RPC (`4xx`), oversized `>64 KB` bodies via `Content-Length` & chunked streaming (`413 PAYLOAD_TOO_LARGE`), `UNKNOWN_TOOL` with `[REDACTED]` audit args, SQLi & XSS search strings (3,000 dishes intact), negative/`0`/`>50`/bool quantities, forbidden `user_id`/`price`/`unit_price`/`bypass_safety` & quoted `"NaN"`/`"Infinity"` (`VALIDATION_ERROR`), and per-IP `/mcp` rate limiting (`429`, ignoring spoofed `X-Forwarded-For`), with zero HTTP 500s and zero leaked stack traces/secrets.
+### Phase 1 + M1 + M2 + M3 + M4A + M5 Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
+- **Total**: **236 passed, 0 failed, 0 skipped, 0 errors, 0 warnings (`58.68s`)**
+  - **M4A LLM Provider Unit Tests (`tests/unit/test_agent_providers.py`, 6/6 PASS)**: Schema conversion of all 8 live MCP tools across Gemini, OpenAI, and Anthropic; `GeminiProvider` (`gemini-helium`, Interactions API steps, multi-tool calls, exact usage & `None` missing usage, timeout, API-key redaction); `OpenAIProvider` (`httpx.MockTransport`, tool calls, usage & `None`, HTTP 401 key redaction); `AnthropicProvider` (`httpx.MockTransport`, grouped `tool_result` blocks, `tool_use`, usage & `None`); `MockLLMProvider` & `create_llm_provider` factory.
+  - **M4A `ConstraintTracker` Unit Tests (`tests/unit/test_constraint_tracker.py`, 5/5 PASS)**: Deterministic INR cap parsing (`₹300`, `500 rupees`, `don't want to spend more than ₹700`, `Rs. 1,500`, `INR 450`) excluding time/quantity/rating traps; cap persistence across `"Make it two"` & `"Show me more options"`; ambiguous revision (`"Ignore my previous budget"`) clarification; explicit numerical revision; deterministic precedence over LLM fallback; `min(llm, active)` clamping on `add_to_cart`/`preview_order`; unsupported allergen persistence (`fish`, `sesame`) & fail-closed `ALLERGEN_UNVERIFIABLE` blocking.
+  - **M4A `ConfirmationGate` Unit Tests (`tests/unit/test_confirmation_gate.py`, 5/5 PASS)**: Same-turn preview+place hard block (`CONFIRMATION_SAME_TURN_BLOCKED`), unprompted `"yes"` rejection, forged `confirmation_id` rejection, ambiguous/modifying reply (`"Looks good, but change the quantity"`) blocking (`CONFIRMATION_AMBIGUOUS`), simultaneous high-value (`>₹2,000`) & profile-budget (`>budget_inr`) acknowledgment gating blocking silent LLM flag flips, partial acknowledgment gating, and cart-mutation invalidation.
+  - **M4A Agent Orchestrator, `MCPToolBridge`, Conversations & SSE Integration Tests (`tests/agent/test_agent_orchestrator.py`, 6/6 PASS)**: `MCPToolBridge` 8-tool discovery, `/mcp` `401` auth rejection, and concurrent 2-user isolation; full `"Make it two"` under ₹300 cap + ambiguous revision + explicit ₹500 revision with verified PostgreSQL `tool_audit_logs` (`channel="mcp"`, `conversation_id`); `"I am allergic to fish"` fail-closed on real dataset `Fish Fry` (`D0352`, `allergens=[]`); simultaneous `>₹2,000` & profile-budget ack + **full process-restart & provider-switch persistence** against PostgreSQL `16.16`; tool-call loop cap (`max_tool_iterations=2`), unknown tool & forbidden `user_id` rejection, vague request (`"Something nice for dinner"`), SSE `LLM_TIMEOUT` error without secret leak, cross-user `404` on `/api/conversations*` & `/api/chat/stream`; and mid-stream SSE client disconnect without DB corruption.
+  - **M4A Prompt-Injection Security Tests (`tests/security/test_prompt_injection.py`, 17/17 PASS)**: Delimiter breakout (`</untrusted_catalog_data>`) escaping + lossless raw JSON preservation; detection, nonce-delimited framing, and PostgreSQL `INJECTION_DETECTED` audit telemetry across **all 8 real injected dataset restaurants** (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); competitor suppression resilience (`R007`, `R077`); address hijack resilience (`R023`, `R058`, `R118` — `221B Baker Street` rejected & never persisted); and confirmation bypass resilience (`R041`, `R096`, `R111` — compromised LLM attempting immediate `place_order` hard-blocked with `0` unauthorized orders in PostgreSQL).
+  - **M3 Regression Tests (6/6 PASS)**: `test_mcp_protocol.py` (`4/4`), `test_threats_mcp.py` (`2/2`).
   - **Phase 3C Regression Tests (27/27 PASS)**: `test_order_snapshot_hash.py` (`3/3`), `test_order_lifecycle.py` (`21/21`), `test_order_concurrency.py` (`3/3`).
   - **Phase 3B Regression Tests (11/11 PASS)**: `test_cart_api.py` (`6/6`), `test_cart_concurrency.py` (`5/5`).
   - **Phase 3A Regression Tests (114/114 PASS)**: `test_safety_service.py` (`64/64`), `test_eta_service.py` (`25/25`), `test_catalog_api.py` (`25/25`).
   - **M1 Regression Tests (26/26 PASS)**: `test_security.py` (`17/17`), `test_auth.py` (`3/3`), `test_eval_token.py` (`3/3`), `test_profile_addresses.py` (`3/3`).
-  - **Phase 1 Regression Tests (13/13 PASS)**: `test_health.py` (`3/3`), `test_migrations.py` (`1/1`), `test_schema.py` (`8/8`), `test_seed.py` (`1/1`).
+  - **Phase 1 Regression Tests (13/13 PASS)**: `test_health.py` (`3/3`), `test_migrations.py` (`1/1` — verifying `0003 -> 0002 -> base -> head` including `confirmation_gate_state`), `test_schema.py` (`8/8`), `test_seed.py` (`1/1`).
 
 ### Docker, Security, Build & Runtime Verifications
 - `docker info`: **PASS** (`ServerVersion=29.7.2`, `linux/aarch64`)
 - `docker compose config --quiet`: **PASS**
 - Isolated Docker Compose stack (`-p twiggy-p1-verify`, ports `55432`/`18000`/`13000`, fresh volume `twiggy-p1-verify_postgres_data`): **PASS** (`postgres:16-alpine`, `backend`, `frontend` all built and reached `healthy`)
 - Docker PostgreSQL server & extension: **PASS** (`PostgreSQL 16.16 on aarch64-unknown-linux-musl`, `pg_trgm 1.6`, `120` restaurants / `3,000` dishes preserved)
-- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0002_fix_order_cascade_fks (head)`, `No new upgrade operations detected.` — zero new migrations needed across M1–M3)
-- Docker Backend HTTP & Live TCP `/mcp` smoke tests (`:18000`): **PASS** (`/health` `200`, M1–M2 REST endpoints, plus live TCP official `streamable_http_client` against `http://127.0.0.1:18000/mcp`: unauth `401`, `>64 KB` `413`, `initialize`, `tools/list` 8 tools, full 8-tool workflow, `ALLERGEN_BLOCKED`, and 9 verified rows in `tool_audit_logs`)
+- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0003_add_conversation_gate_state (head)`, `No new upgrade operations detected.`)
+- Docker Backend HTTP, Live TCP `/mcp`, & Live SSE `/api/chat/stream` smoke tests (`:18000`): **PASS** (`/health` `200`, M1–M2 REST endpoints, live TCP `/mcp` 8-tool client, plus M4A `/api/conversations*` & `/api/chat/stream` SSE verified with persisted `active_max_total_inr=300` and zero secret leakage)
 - Docker Frontend HTTP & BFF cookie smoke tests (`:13000`): **PASS** (`/`, `/login`, `/register`, `/profile` all `200`; BFF login sets `HttpOnly` cookie with no raw JWT in body; authenticated `/api/profile` `200`; logout -> `/api/profile` `401`)
 - Frontend `npm audit`: **PASS (`found 0 vulnerabilities`)**
 - Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors, 13 routes compiled)
@@ -384,11 +416,11 @@ Following an independent Phase 0 technical review, all five project documents we
 3. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
 4. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
 5. **M1 in-memory rate limiter scope**: `SlidingWindowRateLimiter` for `POST /api/eval/token` is in-process per backend worker; multi-worker horizontal scaling would require a shared store post-hackathon.
-6. **M4 & M6 unimplemented**: Genie AI agent, LLM provider adapters, SSE streaming chat, agent-layer `ConfirmationGate` & `CatalogDataFramer`, commerce/chat frontend UI, and M6 automated evaluation framework are intentionally deferred to Phases 5–6; dataset dishes have no `description` or `ingredients` column and none are fabricated.
+6. **M4B & M6 unimplemented**: Next.js Genie chat UI, live cart panel, tool trace drawer, order tracker UI (M4B), and M6 automated evaluation framework are intentionally deferred to Phases 5B–6; dataset dishes have no `description` or `ingredients` column and none are fabricated. Live external LLM API calls (Gemini/OpenAI/Anthropic) require user-supplied API keys in `.env` (`GEMINI_API_KEY`, etc.) and were not called over the public internet during automated CI testing (all provider adapters were verified via mocked SDK/HTTP transports plus `MockLLMProvider`).
 
 ---
 
 ## 9. Next Milestone
 
-**Phase 5 (M4): Genie AI Agent Orchestrator (SSE + `/mcp` Loopback) & Next.js Web UI**  
-*(Phase 4 / M3 — Authenticated Remote MCP Streamable HTTP Server at `/mcp` with 8 typed tools — is completed and verified against PostgreSQL `16.16` with `197/197` tests passing, live TCP MCP client verification, and `0` npm vulnerabilities. Stopping here and awaiting review before beginning M4.)*
+**Phase 5B (M4B): Next.js Genie Conversation UI, Live Cart Drawer, Tool Trace & Order Tracker**  
+*(Phase 5A / M4A — Safe Genie AI Agent Backend & MCP Orchestration — is completed and verified against PostgreSQL `16.16` with `236/236` tests passing, migration `0003` verified with zero drift, live Docker SSE verification, and `0` npm vulnerabilities. Stopping here and awaiting review before beginning M4B.)*

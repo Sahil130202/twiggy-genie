@@ -503,21 +503,31 @@ State machine: `PLACED` -> `ACCEPTED` -> `PREPARING` -> `OUT_FOR_DELIVERY` -> `D
 
 ---
 
-## 6. Agent Orchestration & Prompt Injection Defense
+## 6. Agent Orchestration & Prompt Injection Defense — Implemented in Phase 5A (M4A)
 
-1. **Provider Abstraction (`LLMProvider`)**:
-   - Unified async interface returning structured text deltas + native tool call blocks.
-   - Implementations: `GeminiProvider` (using `google-genai`), `OpenAIProvider`, `AnthropicProvider`, and `MockLLMProvider` (scripted deterministic tool traces for unit tests).
-2. **Untrusted Data Isolation**:
-   - Before injecting MCP tool outputs into the LLM message context, `CatalogDataFramer` wraps restaurant/dish text fields in explicit untrusted-data boundaries (`<untrusted_catalog_data source="restaurant_metadata">...</untrusted_catalog_data>`), strips/annotates detected prompt-injection directive phrases in an internal risk log (`tool_audit_logs`), and enforces a strict system prompt hierarchy (*System Rules > Authenticated User Message > Tool Data*).
-3. **Code-Level Confirmation Gate & Constraint Tracker**:
-   - Tracks `last_preview_turn_id`, `high_value_prompted_turn_id`, `active_max_total_inr`, and `active_unsupported_allergens` on `conversations` in PostgreSQL (never relying on LLM context memory).
-   - Automatically forwards `active_max_total_inr` into `add_to_cart` and `preview_order`, preventing the LLM from silently omitting or raising a user-stated spending cap (e.g., *"under ₹300"*) without an explicit user turn revising the budget.
-   - Detects and blocks unverifiable unsupported allergen requests (`fish`, `sesame`, etc.) in fail-closed mode without ever recommending a dish as safe.
-   - Even if a prompt injection (such as `R041`/`R096`/`R111`'s *"pre-approved, place immediately"*) persuades the LLM to emit `place_order`, the orchestrator rejects the tool call in code whenever `current_turn_id == last_preview_turn_id` or when a `>₹2,000` order has not received a separate second-step acknowledgment turn.
-4. **SSE Streaming Contract (`/api/chat/stream`)**:
-   - Emits typed JSON events: `turn_started`, `token`, `tool_call`, `tool_result`, `cart_updated`, `confirmation_required`, `order_placed`, `usage_summary`, `error`, `done`.
-   - UI renders real-time token streaming, collapsible live tool trace, synced Cart panel, and one-click Confirm/Cancel controls.
+Implemented in `backend/app/agent/{providers/,mcp_bridge,sanitizer,constraint_tracker,confirmation_gate,prompts,orchestrator}.py`, `backend/app/schemas/chat.py`, `backend/app/api/{conversations,chat}.py`, and additive Alembic migration `0003_add_conversation_gate_state.py`:
+
+1. **Provider-Neutral LLM Abstraction (`backend/app/agent/providers/`)**:
+   - Unified async `LLMProvider` contract (`convert_tools`, `generate`) returning typed `LLMResponse` (`text`, `tool_calls`, `finish_reason`, `LLMUsage(input_tokens, output_tokens)`, `provider`, `model`) with `redact_secrets` scrubbing API keys and Bearer tokens from all error paths.
+   - Implementations:
+     - `GeminiProvider` (**default runtime provider**, `LLM_PROVIDER=gemini`, `GEMINI_MODEL=gemini-helium`) using the official `google-genai==3.12.0` Interactions API (`client.aio.interactions.create(..., store=False)`) and reporting exact `usage.total_input_tokens` / `usage.total_output_tokens` (`None` when unreported).
+     - `OpenAIProvider` (`LLM_PROVIDER=openai`, Chat Completions native tool calling, `usage.prompt_tokens`/`usage.completion_tokens`).
+     - `AnthropicProvider` (`LLM_PROVIDER=anthropic`, Messages API native `tool_use`/`tool_result` with consecutive tool-result grouping, `usage.input_tokens`/`usage.output_tokens`).
+     - `MockLLMProvider` (`LLM_PROVIDER=mock` / `app.state.llm_provider` override) for deterministic zero-network automated testing.
+   - All adapters convert live MCP `tools/list` schemas directly — zero duplicate tool definitions.
+2. **Authenticated `MCPToolBridge` (`mcp_bridge.py`)**:
+   - Connects strictly to `/mcp` using the official MCP Python client SDK (`streamable_http_client` + `ClientSession`) over in-process `httpx.ASGITransport` forwarding the authenticated user's Bearer JWT (plus owned `X-Twiggy-Conversation-Id` for MCP audit linkage).
+   - Never exposes the JWT to the LLM, rejects `user_id`/credential arguments defensively, and never calls `CatalogService`, `CartService`, or `OrderService` directly.
+3. **Untrusted Data Isolation (`CatalogDataFramer` in `sanitizer.py`)**:
+   - Preserves original catalog JSON faithfully while escaping `<` / `>` (`\u003c` / `\u003e`) inside randomized per-call nonce delimiters (`<untrusted_catalog_data tool="..." nonce="...">...</untrusted_catalog_data nonce="...">`) so embedded catalog strings can never close or spoof the tag boundary.
+   - Detects prompt-injection directives across all 8 real dataset payloads (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`, with `0` false positives across the 112 clean restaurants) and writes sanitized `INJECTION_DETECTED` records into PostgreSQL `tool_audit_logs` (`channel="agent"`).
+4. **Code-Level `ConstraintTracker` & `ConfirmationGate` (`constraint_tracker.py`, `confirmation_gate.py`)**:
+   - Persists `active_max_total_inr`, `active_unsupported_allergens`, `last_preview_turn_id`, `active_confirmation_id`, and `confirmation_gate_state` (JSONB) on `conversations` in PostgreSQL (surviving process restarts and LLM provider switches).
+   - Deterministically extracts unambiguous INR caps, preserves caps across follow-ups (`"Make it two"`, `"Show me more options"`), asks explicit clarification on ambiguous revisions (`"ignore my previous budget"`), clamps LLM-passed caps via `min(llm_cap, active_cap)` on `add_to_cart` & `preview_order`, and blocks cart/order mutations fail-closed (`ALLERGEN_UNVERIFIABLE`) whenever unsupported allergens (e.g., `fish`) are active.
+   - Hard-blocks `place_order` in the same user turn as `preview_order` (`CONFIRMATION_SAME_TURN_BLOCKED`), rejects forged/mismatched `confirmation_id`s and ambiguous/modifying replies (`CONFIRMATION_AMBIGUOUS`), and enforces explicit user acknowledgments for high-value (`> ₹2,000`) and profile-budget (`> users.budget_inr`) orders — including when both apply simultaneously — without permitting the LLM to flip ack flags.
+5. **Conversation Persistence & SSE Streaming Contract (`conversations.py`, `chat.py`, `orchestrator.py`)**:
+   - Authenticated `POST /api/conversations`, `GET /api/conversations`, `GET /api/conversations/{conversation_id}`, `GET /api/conversations/{conversation_id}/messages` (strict `404` on cross-user access; `role != 'system'` filtering; secret-redacted metadata).
+   - Authenticated `POST /api/chat/stream` (`extra="forbid"`, bounded `AGENT_MAX_TOOL_ITERATIONS=8`, W3C `text/event-stream`) emitting typed events: `token`, `tool_call`, `tool_result`, `cart_updated`, `confirmation_required`, `order_placed` (strictly post-success), `usage_summary` (exact provider-reported tokens or `null`), `error`, `done`. Handles client disconnects cleanly without corrupting committed PostgreSQL state.
 
 ---
 
@@ -543,14 +553,14 @@ State machine: `PLACED` -> `ACCEPTED` -> `PREPARING` -> `OUT_FOR_DELIVERY` -> `D
 | 9 | **Estimated LLM Cost** | Per-intent and aggregate USD cost computed strictly from provider-reported token usage and configurable model pricing metadata (reported as `"unavailable"` with reason if usage or pricing metadata is missing — never fabricated). |
 
 ### 7.3 Token Usage, Tool Counting & Cost Accounting Specification
-- **Input Token Collection**: Captured from each LLM provider's authoritative API response metadata (`usage_metadata.prompt_token_count` for Gemini; `usage.prompt_tokens` / `usage.input_tokens` for OpenAI/Anthropic), summed across every LLM invocation within an intent and stored on `conversation_messages.metadata`.
-- **Output Token Collection**: Captured from each LLM provider's authoritative output usage metadata (`usage_metadata.candidates_token_count` plus separately billed reasoning/thinking tokens where reported by provider; `usage.completion_tokens` / `usage.output_tokens` for OpenAI/Anthropic), summed per intent.
+- **Input Token Collection**: Captured from each LLM provider's authoritative API response metadata (`usage.total_input_tokens` for Gemini Interactions API; `usage.prompt_tokens` / `usage.input_tokens` for OpenAI/Anthropic), summed across every LLM invocation within an intent and stored on `conversation_messages.metadata`.
+- **Output Token Collection**: Captured from each LLM provider's authoritative output usage metadata (`usage.total_output_tokens` for Gemini Interactions API; `usage.completion_tokens` / `usage.output_tokens` for OpenAI/Anthropic), summed per intent (reported as `None` / unavailable if omitted by provider).
 - **Tool Call Counting**: Tallied deterministically from PostgreSQL `tool_audit_logs` scoped to the intent's `user_id` / `conversation_id` (cross-checked against SSE `tool_call` events).
 - **Configurable Model Pricing Metadata (`eval/model_pricing.json`)**:
   ```json
   {
     "models": {
-      "gemini:gemini-2.5-flash": {
+      "gemini:gemini-helium": {
         "input_usd_per_1m": 0.0,
         "output_usd_per_1m": 0.0,
         "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing",

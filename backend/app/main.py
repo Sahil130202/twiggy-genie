@@ -12,6 +12,8 @@ from starlette.routing import Route
 
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
+from app.api.chat import router as chat_router
+from app.api.conversations import router as conversations_router
 from app.api.eval_auth import router as eval_auth_router
 from app.api.orders import router as orders_router
 from app.api.profile import router as profile_router
@@ -70,8 +72,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Twiggy Genie API",
-        version="0.4.0",
-        description="Twiggy Genie backend (Phase 4 / M3: Commerce API + Authenticated Streamable HTTP MCP Server at /mcp).",
+        version="0.5.0-a",
+        description="Twiggy Genie backend (Phase 5A / M4A: Commerce API + Authenticated Streamable HTTP MCP Server + Safe Genie Agent Backend).",
         lifespan=lifespan,
     )
 
@@ -90,6 +92,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(restaurants_router)
     app.include_router(cart_router)
     app.include_router(orders_router)
+    app.include_router(conversations_router)
+    app.include_router(chat_router)
 
     # Mount single official MCP Streamable HTTP endpoint at /mcp (no trailing-slash 307).
     mcp_asgi_app = MCPSecurityASGIApp(
