@@ -1,6 +1,6 @@
 # Twiggy Genie — System Architecture & Requirements Specification
 
-> **Status**: Phase 3A (Catalog Search, Menus, `SafetyGuardrailService` & `ETAService`) Implemented & Verified (Phase 3B Cart, Phase 3C Orders/Lifecycle, M3–M6 Not Implemented)  
+> **Status**: Phase 3A & Phase 3B (Catalog Search, Safety Foundation, ETA & Persistent Cart) Implemented & Verified (Phase 3C Orders/Lifecycle, M3–M6 Not Implemented)  
 > **Architecture Pattern**: Modular Monolith Backend (FastAPI + Embedded `/mcp` Streamable HTTP Server + Genie Agent SSE) + Next.js Frontend + PostgreSQL 16  
 > **Key Principle**: **Single Enforcement Choke Point** — REST API, external MCP clients, and the Genie Web Agent all execute identical domain services and backend safety guardrails.
 
@@ -389,6 +389,15 @@ Implemented in `backend/app/services/{safety_service,eta_service,catalog_service
 - **`ETAService`**: Computes `travel_minutes = max(5, round(haversine_km * 2.5) + 3)` (`R = 6371.0 km`) and `eta_minutes = prep_minutes + travel_minutes` (`max(prep_minutes) + travel_minutes` helper for Phase 3B/3C multi-item carts). Server-side destination priority: (1) owned `delivery_address_id` (`404 RESOURCE_NOT_FOUND` on unowned/missing), (2) default saved `UserAddress` matching target city, (3) authoritative `CITY_CENTROIDS[target_city]`.
 - **`GET /api/restaurants`**: Authenticated, `extra="forbid"` query model supporting all 8 required filters (`city`, `cuisine`, `diet`, `max_dish_price`, `min_rating`, `max_eta_minutes`, `min_spice`/`max_spice` `0..5`, `only_open`) plus `query`, `delivery_address_id`, `limit`. Executes strictly O(1) batched SQL queries (`<= 4` total, zero N+1), deterministic sort `(-rating, estimated_eta_minutes, id)`, and exposes `available_dish_count`, `safe_dish_count`, and `matching_safe_dish_count`.
 - **`GET /api/restaurants/{restaurant_id}/menu`**: Returns authoritative restaurant metadata (`is_open`, `closed_notice`, passive raw `description`) and exact dataset dish rows (`D0001`–`D3000`, no fabricated dish `description`/`ingredients`, explicit `NULL` vs `[]` allergen preservation) annotated with `safe_for_user`, `diet_compatible`, `allergen_status`, `matched_allergens`, `unsupported_allergens`, `reason_code`, `eta_minutes`, and `is_orderable` (`is_open and is_available and safe_for_user`).
+
+### 5.1.2 Implemented Persistent Cart, Concurrency & Safety Enforcement (Phase 3B)
+
+Implemented in `backend/app/services/cart_service.py`, `backend/app/schemas/cart.py`, and `backend/app/api/cart.py`:
+
+- **Endpoints**: Authenticated `GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{dish_id}`, `DELETE /api/cart/items/{dish_id}`, and `DELETE /api/cart` using `extra="forbid"` schemas (rejecting client-supplied `price`, `unit_price`, `restaurant_id`, `user_id`, or checkout acknowledgment flags).
+- **Single-Restaurant & Atomic Replacement Semantics**: Adding an existing dish increments quantity (`<= 50`); adding from another restaurant returns `409 DIFFERENT_RESTAURANT_IN_CART` unless `replace_cart=true`. With `replace_cart=true`, all dish/restaurant/safety/budget validations execute before clearing existing items so failed replacements never destroy the cart.
+- **Pricing & Budget Separation**: All unit prices and totals are computed strictly from PostgreSQL `dishes.price` (`delivery_fee_inr = 0`, `tax_inr = 0`, `grand_total_inr = subtotal_inr`). Request-specific `max_total_inr` is a hard backend cap (`422 REQUEST_BUDGET_EXCEEDED`, full rollback). Persistent `users.budget_inr` and `high_value_threshold_inr` (`> ₹2,000`) are surfaced solely as informational indicators (`exceeds_profile_budget`, `requires_high_value_ack`) for Phase 3C checkout — never treated as hard cart caps or consumed during cart mutations.
+- **Deadlock-Free Lock Hierarchy & Confirmation Invalidation**: Every cart mutation acquires PostgreSQL locks in strict order: `users (FOR UPDATE, populate_existing=True)` -> `carts (FOR UPDATE)` -> `cart_items (ORDER BY dish_id ASC FOR UPDATE)` -> `order_confirmations (UPDATE status='INVALIDATED' WHERE user_id=:uid AND status='PENDING')`, guaranteeing zero duplicate `(cart_id, dish_id)` rows, zero budget-cap race bypasses, and cross-user confirmation isolation. `GET /api/cart` hydrates in `<= 3` SQL statements (zero N+1) and re-evaluates `SafetyGuardrailService` live against the current user profile.
 
 ### 5.2 MCP Server & 8 Required Tools (`/mcp`)
 

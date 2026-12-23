@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     eval_token_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     trusted_proxy_ips: str = Field(default="")
 
+    # Commerce & safety guardrail thresholds
+    high_value_threshold_inr: int = Field(default=2000, gt=0, le=10_000_000)
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

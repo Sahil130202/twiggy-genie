@@ -14,16 +14,16 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 
 ## 2. Technology Choices & Project Structure
 
-| Layer | Stack (Phase 3A Status) |
+| Layer | Stack (Phase 3B Status) |
 |---|---|
 | **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS *(M1 `/register`, `/login`, `/profile` + `HttpOnly` cookie BFF verified; `0` npm vulnerabilities; no commerce/Genie UI built yet)* |
-| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `uv` *(Phase 1 + M1 auth/profiles/eval-token + Phase 3A catalog search, menus, `SafetyGuardrailService` & `ETAService` verified)* |
-| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Phase 1 + M1 + Phase 3A verified in Docker PG `16.16`; no new migrations needed since `0002_fix_order_cascade_fks`)* |
+| **Backend** | Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2.0 (async + `asyncpg`), Alembic, `argon2-cffi`, `PyJWT`, `uv` *(Phase 1 + M1 auth/profiles/eval-token + Phase 3A catalog/safety/ETA + Phase 3B persistent cart & cart safety verified)* |
+| **Database** | PostgreSQL 16 (`postgres:16-alpine`, verified `16.16` with `pg_trgm 1.6`) *(Phase 1 + M1 + Phase 3A + Phase 3B verified in Docker PG `16.16`; no new migrations needed since `0002_fix_order_cascade_fks`)* |
 | **MCP Server** | Official MCP Python SDK, Streamable HTTP transport at `/mcp`, per-user JWT Bearer auth *(Not Implemented — Phase 4 / M3; JWT verifier reused from M1)* |
 | **AI Agent** | Configurable `LLMProvider` (Gemini / OpenAI / Anthropic / Mock), native tool calling via `/mcp` *(Not Implemented — Phase 5 / M4)* |
 | **Infrastructure** | Docker (`29.7.2`), Docker Compose (`v5.3.1`), Server-Sent Events (SSE) *(All 3 containers built, started, and verified healthy for M1)* |
 
-### Repository Layout (Phase 3A)
+### Repository Layout (Phase 3B)
 ```text
 .
 ├── .env.example
@@ -56,20 +56,21 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 │   │       ├── 0001_initial_schema.py
 │   │       └── 0002_fix_order_cascade_fks.py
 │   ├── app/
-│   │   ├── main.py               # create_app() factory, lifespan, /health, M1 & Phase 3A routers
+│   │   ├── main.py               # create_app() factory, lifespan, /health, M1 & Phase 3A/3B routers
 │   │   ├── core/                 # config.py, constants.py, db.py, errors.py, logging.py, rate_limit.py, security.py
 │   │   ├── models/               # 13 SQLAlchemy 2.0 async ORM models
-│   │   ├── schemas/              # auth.py, eval_auth.py, profile.py, catalog.py
+│   │   ├── schemas/              # auth.py, eval_auth.py, profile.py, catalog.py, cart.py
 │   │   ├── services/             # auth_service.py, eval_auth_service.py, profile_service.py,
-│   │   │                         # safety_service.py, eta_service.py, catalog_service.py
-│   │   ├── api/                  # deps.py, auth.py, eval_auth.py, profile.py, restaurants.py
+│   │   │                         # safety_service.py, eta_service.py, catalog_service.py, cart_service.py
+│   │   ├── api/                  # deps.py, auth.py, eval_auth.py, profile.py, restaurants.py, cart.py
 │   │   └── seed/load_dataset.py  # Idempotent JSON dataset seeder
 │   └── tests/
 │       ├── conftest.py
 │       ├── unit/                 # test_security.py, test_safety_service.py, test_eta_service.py
-│       └── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py,
-│                                 # test_auth.py, test_eval_token.py, test_profile_addresses.py,
-│                                 # test_catalog_api.py
+│       ├── integration/          # test_migrations.py, test_schema.py, test_seed.py, test_health.py,
+│       │                         # test_auth.py, test_eval_token.py, test_profile_addresses.py,
+│       │                         # test_catalog_api.py, test_cart_api.py
+│       └── concurrency/          # test_cart_concurrency.py
 └── frontend/
     ├── .dockerignore
     ├── Dockerfile
@@ -170,6 +171,21 @@ npm run typecheck && npm run build && npm audit
       "http://localhost:8000/api/restaurants/R085/menu"
     ```
 
+### Phase 3B Implemented Persistent Cart & Cart Safety Contracts
+- **Endpoints (`backend/app/api/cart.py`, `backend/app/services/cart_service.py`, `backend/app/schemas/cart.py`)**:
+  - `GET /api/cart` — Read-only retrieval of the authenticated user's persistent cart in `<= 3` SQL queries (zero N+1), hydrating server-derived unit prices, line totals, transparent demo pricing (`delivery_fee_inr = 0`, `tax_inr = 0`, `grand_total_inr = subtotal_inr`), live dish & restaurant availability, live `SafetyGuardrailService` assessments per item (reflecting any profile updates made after adding items), plus informational `profile_budget_inr`, `exceeds_profile_budget`, `high_value_threshold_inr`, and `requires_high_value_ack`.
+  - `POST /api/cart/items` — Strict `extra="forbid"` payload `{dish_id, quantity=1..50, max_total_inr?, replace_cart=false}` (rejects client-supplied `price`, `unit_price`, `restaurant_id`, `user_id`, or ack fields with `422`). Validates restaurant open (`409 RESTAURANT_CLOSED`), dish available (`409 DISH_UNAVAILABLE`), `SafetyGuardrailService` (`422 ALLERGEN_BLOCKED` / `ALLERGEN_UNVERIFIABLE` / `DIET_BLOCKED` / `JAIN_COMPATIBILITY_UNCERTAIN`), single-restaurant invariant (`409 DIFFERENT_RESTAURANT_IN_CART` unless `replace_cart=true`), cumulative quantity cap (`<= 50`, `422 QUANTITY_LIMIT_EXCEEDED`), and request-specific `max_total_inr` (`422 REQUEST_BUDGET_EXCEEDED`). Adding an existing dish increments its quantity; `replace_cart=true` validates everything BEFORE clearing the existing cart so failed replacements never destroy the cart.
+  - `PATCH /api/cart/items/{dish_id}` — Strict `extra="forbid"` payload `{quantity: 1..50, max_total_inr?}` setting absolute quantity after revalidating live open status, dish availability, current profile safety, and `max_total_inr`.
+  - `DELETE /api/cart/items/{dish_id}` — Removes one owned cart item (`404 RESOURCE_NOT_FOUND` if absent); clears `cart.restaurant_id` when the last item is removed.
+  - `DELETE /api/cart` — Clears all items in the authenticated user's cart without touching any other user's cart.
+- **Spending-Limit Distinction**:
+  - **Request-specific `max_total_inr`** is a hard backend cap evaluated against live DB prospective `grand_total_inr` across all cart items (e.g., `₹200 × 1 <= ₹300` succeeds; `₹200 × 2 = ₹400 > ₹300` rejects with `422 REQUEST_BUDGET_EXCEEDED` and rolls back).
+  - **Persistent `users.budget_inr`** is a preference, NOT a hard cart cap: cart mutations exceeding `budget_inr` succeed while exposing `exceeds_profile_budget = true` for the future Phase 3C `BUDGET_EXCEEDED_ACK_REQUIRED` flow.
+  - **High-value `> ₹2,000`** exposes informational `requires_high_value_ack` only; no acknowledgments are accepted or consumed in Phase 3B.
+- **Concurrency & Confirmation Invalidation**:
+  - Strict deadlock-free PostgreSQL lock hierarchy on every cart mutation: `users (FOR UPDATE, populate_existing)` -> `carts (FOR UPDATE)` -> `cart_items (ORDER BY dish_id ASC FOR UPDATE)` -> `order_confirmations (UPDATE status='INVALIDATED' WHERE user_id=:uid AND status='PENDING')`.
+  - Every successful Add, Update, Remove, Clear, or Replace atomically transitions the authenticated user's `PENDING` confirmations to `INVALIDATED` without affecting other users' confirmations or non-`PENDING` rows; any failed mutation rolls back cleanly.
+
 ---
 
 ## 3. Dataset Information
@@ -230,10 +246,10 @@ Following an independent Phase 0 technical review, all five project documents we
 | **Phase 0: Project Reconnaissance & Review Corrections** | **Completed & Verified** | Workspace inspected, dataset downloaded & audited, all 5 design docs authored and corrected per independent technical review. |
 | **Phase 1: Bootstrap, Docker, DB Schema & Seeding** | **Completed & Verified** | Git initialized; `.gitignore`, `.env.example`, `backend/.dockerignore`, `frontend/.dockerignore`, `docker-compose.yml` (all 3 containers built, started, and verified `healthy` in isolated `-p twiggy-p1-verify`), PostgreSQL **`16.16`** + `pg_trgm 1.6`, FastAPI `/health` (`HTTP 200`), all 13 SQLAlchemy 2.0 async models, Alembic `0001_initial_schema` + `0002_fix_order_cascade_fks` (zero drift), atomic idempotent seeder (`120` restaurants / `3,000` dishes verified twice in Docker PG 16), minimal Next.js placeholder (`0` npm vulnerabilities, `tsc` + `next build` + Docker `HTTP 200`), and **`13/13` pytest tests passing against PostgreSQL `16.16`**. |
 | **M1: Auth, User Profiles & `POST /api/eval/token`** | **Completed & Verified** | Argon2id password hashing, HS256 JWT (`sub`/`iss`/`iat`/`exp`/`jti`), live DB user reload, `POST /api/auth/{register,login}`, `GET /api/auth/me`, mandatory `POST /api/eval/token` (feature flag, `<=120m` TTL, per-IP rate limit, `eggetarian`, city-centroid address, unsupported allergens), `GET/PUT /api/profile`, `CRUD /api/profile/addresses` (row-locked single-default invariant, 404 cross-user isolation), Next.js `/register`, `/login`, `/profile` with `HttpOnly` cookie BFF, and `39/39` pytest tests passing against PostgreSQL `16.16`. |
-| **M2 + Core M5 (Phase 3): Commerce API, Unified ETA, Safety Guardrails & Lifecycle** | **In Progress (Phase 3A Completed & Verified; 3B/3C Not Implemented)** | **Phase 3A Complete**: `SafetyGuardrailService`, `ETAService`, `GET /api/restaurants` (all 8 filters + `query` + `delivery_address_id`), `GET /api/restaurants/{restaurant_id}/menu` with per-dish safety & ETA annotations, zero-N+1 queries, and `153/153` pytest tests passing against PostgreSQL `16.16`. **Not Implemented**: Phase 3B (cart APIs/mutations) and Phase 3C (order preview, confirmations, placement, lifecycle, cancellation). |
+| **M2 + Core M5 (Phase 3): Commerce API, Unified ETA, Safety Guardrails & Lifecycle** | **In Progress (Phase 3A & 3B Completed & Verified; Phase 3C Not Implemented)** | **Phase 3A Complete**: `SafetyGuardrailService`, `ETAService`, `GET /api/restaurants` (8 filters), `GET /api/restaurants/{id}/menu`. **Phase 3B Complete**: Persistent single-restaurant cart (`GET/DELETE /api/cart`, `POST/PATCH/DELETE /api/cart/items`), server-derived demo pricing, hard `max_total_inr` vs informational `budget_inr`/`>₹2,000`, full `SafetyGuardrailService` + open/availability checks, row-locked concurrency, and `PENDING` confirmation invalidation (`164/164` pytest tests passing against PostgreSQL `16.16`). **Not Implemented**: Phase 3C (order preview, confirmations, placement, lifecycle, cancellation). |
 | **M3: MCP Server (`/mcp`, 8 Typed Tools)** | **Not Implemented** | Scheduled for Phase 4. |
 | **M4: Genie AI Agent & Next.js Web UI** | **Not Implemented** | M1 auth/profile pages only; Genie agent & commerce UI scheduled for Phase 5. |
-| **M5: Backend-Enforced Safety Guardrails** | **In Progress (Core Dish Safety Complete in 3A; Cart/Order/Agent Gates Not Implemented)** | `SafetyGuardrailService` verified across full diet/allergen/fail-closed matrix in Phase 3A; cart/preview/placement enforcement, snapshot hashing, budget gates, and Confirmation Gate scheduled for Phase 3B/3C and Phase 5. |
+| **M5: Backend-Enforced Safety Guardrails** | **In Progress (Dish & Cart Safety Complete in 3A/3B; Order & Agent Gates Not Implemented)** | `SafetyGuardrailService` verified across catalog (3A) and persistent cart mutations/reads (3B) including `max_total_inr` and confirmation invalidation; order snapshot hashing, preview/placement gates, and agent Confirmation Gate scheduled for Phase 3C and Phase 5. |
 | **M6: Automated Evaluation Framework (9 Mandatory Metrics)** | **Not Implemented** | Scheduled for Phase 6. |
 | **Bonus Features (Voice, Hinglish, External MCP Kit)** | **Not Implemented** | Deferred until M1–M6 pass all acceptance criteria. |
 
@@ -270,6 +286,7 @@ Following an independent Phase 0 technical review, all five project documents we
 | 25 | Phase 2 (M1) frontend verification: `cd frontend && npm run typecheck && npm run build && npm audit` | Succeeded (`exit 0`). `tsc --noEmit` passed; Next.js `15.5.31` built all 13 routes (`/`, `/login`, `/register`, `/profile`, 7 BFF API routes); `npm audit` reported `found 0 vulnerabilities`. |
 | 26 | Phase 2 (M1) full Docker PG `16.16` verification: rebuilt `-p twiggy-p1-verify`, verified `120` restaurants / `3,000` dishes preserved, `alembic upgrade head` & `alembic check` zero drift, `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v`, live HTTP smoke tests (`/health`, `/api/eval/token` -> `/api/profile`, `/api/auth/{register,me}`, `/api/profile/addresses`, frontend `/`, `/login`, `/register`, `/profile`, and BFF `HttpOnly` cookie login/profile/logout), and clean `docker compose -p twiggy-p1-verify stop` | Succeeded (`exit 0`). **`39 passed in 5.33s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; all backend & frontend BFF `HttpOnly` cookie flows verified over live HTTP. |
 | 27 | Phase 3A verification: rebuilt & started `-p twiggy-p1-verify`, checked `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v`, ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP smoke checks against `:18000` (`/api/restaurants`, `/api/restaurants/R085/menu`, `/api/restaurants/R013/menu`, `fish` fail-closed, `R999` `404`, invalid filter `422`) and `:13000` (`/`, `/login`, `/register`, `/profile`), and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`153 passed in 10.39s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; frontend `tsc --noEmit` & `next build` (13 routes) passed with `0` npm audit vulnerabilities; live HTTP smoke checks verified `R085`=20m / `R097`=24m / `R109`=25m, `R013` `is_open=false` (`0/25` orderable), and `fish` fail-closed (`total=0`). |
+| 28 | Phase 3B verification: rebuilt & started `-p twiggy-p1-verify`, confirmed `PostgreSQL 16.16`, `120` restaurants / `3,000` dishes preserved, `alembic current` (`0002_fix_order_cascade_fks (head)`) & `alembic check` (`No new upgrade operations detected.`), ran `TEST_DATABASE_URL="postgresql+asyncpg://twiggy:twiggy_dev_password@127.0.0.1:55432/twiggy_genie_test" uv run pytest -v` (incl. `tests/integration/test_cart_api.py` & `tests/concurrency/test_cart_concurrency.py`), ran `cd frontend && npm run typecheck && npm run build && npm audit`, ran live HTTP Cart API smoke checks on `:18000` (empty cart, add under ₹300 cap, over-cap `REQUEST_BUDGET_EXCEEDED`, `PATCH` exceeding profile `budget_inr=300` without hard block, cross-restaurant `409`, failed `replace_cart` on `R013` preserving original cart, peanut `ALLERGEN_BLOCKED`, successful `replace_cart`, item delete, cart clear) & `:13000` routes, and stopped `-p twiggy-p1-verify` cleanly | Succeeded (`exit 0`). **`164 passed in 17.40s`**, `0` failures, `0` warnings against PostgreSQL `16.16`; all 5 real PostgreSQL concurrency tests passed; frontend `tsc --noEmit` & `next build` (`796ms`, 13 routes) passed with `0` npm vulnerabilities; all live HTTP smoke checks passed with clean container logs. |
 
 ---
 
@@ -281,11 +298,11 @@ Following an independent Phase 0 technical review, all five project documents we
 - Primary key uniqueness (`R001`–`R120`, `D0001`–`D3000`, intent IDs `1`–`40`): **PASS**
 - Null/empty-string check across all required dataset columns: **PASS (0 nulls)**
 
-### Phase 1 + Phase 2 (M1) + Phase 3A Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
-- **Total**: **153 passed, 0 failed, 0 skipped, 0 warnings (`10.39s`)**
-  - **Phase 3A Safety Unit Tests (`tests/unit/test_safety_service.py`, 64/64 PASS)**: Full `4×3` user-diet (`veg`, `jain`, `eggetarian`, `nonveg`) × dish-classification (`veg`, `egg`, `nonveg`) × Jain (`True`/`False`/`None`) matrix (`30` cases), all 7 canonical allergens, implicit `egg` from `veg_type="egg"` (even on `allergens=[]` or `NULL`), sorted multi-allergen matches, fail-closed unsupported user allergens (`fish` on `allergens=[]`), `allergens=[]` vs `allergens=NULL` distinction, canonical + unsupported together, `20` `resolve_effective_diet` non-loosening cases, non-mutation assertion, and `assert_dish_safe_for_user` `422 AppError` contract checks.
-  - **Phase 3A ETA Unit Tests (`tests/unit/test_eta_service.py`, 25/25 PASS)**: Haversine known-coordinate & antipodal-clamp checks, 5-minute travel floor & rounding boundaries (`11` cases), all 7 dataset prep times, multi-item cart `max(prep_minutes)` helper, authoritative `CITY_CENTROIDS` fallback, invalid input rejection, and exact Bengaluru Intent `#1` reference benchmarks (`D2114` -> `20m`, `D2421` -> `24m`, `D2707` -> `25m`).
-  - **Phase 3A Catalog Integration Tests (`tests/integration/test_catalog_api.py`, 25/25 PASS)**: Auth guard (`401`), all 8 search filters + free-text `query` + SQLi safety + default profile city + Bengaluru Intent `#1` combined benchmark (`R085`=20m, `R097`=24m, `R109`=25m) + `spice_level=0`, non-loosening `diet` filter + `eggetarian` vs `veg` `Chocolate Brownie` + Chinese 100% `soy` exclusion + `fish` unsupported fail-closed on `Fish Fry`, valid `R001` menu (`D0001`–`D0025` with duplicate `Rava Upma`), closed `R013` menu (`is_orderable=false`), unavailable dish & all-unavailable restaurant filtering, PostgreSQL `NULL` allergens & `NULL` `jain_friendly` fail-closed handling, prompt-injected `R007` passive data check, unknown restaurant `404`, selected owned address ETA vs cross-user `delivery_address_id` `404` + all-addresses-deleted `city_centroid` fallback + zero cross-user leakage, `19` invalid-filter `422` cases (including forbidden `user_id`/`lat`/`lng`), and SQL query-count assertion (`<= 4` statements, zero N+1).
+### Phase 1 + Phase 2 (M1) + Phase 3A + Phase 3B Automated Tests (`cd backend && uv run pytest -v` against Docker PostgreSQL `16.16`)
+- **Total**: **164 passed, 0 failed, 0 skipped, 0 warnings (`17.40s`)**
+  - **Phase 3B Cart Integration Tests (`tests/integration/test_cart_api.py`, 6/6 PASS)**: Auth guards (`401`), empty cart, add/increment/same-restaurant/cross-restaurant `409`/successful & failed `replace_cart=true` (closed `R013`, unknown dish, over-cap preserving original cart), absolute `PATCH` & quantity boundaries (`0`/`1`/`50`/`51`/increment `>50`), forbidden client fields (`price`/`unit_price`/`restaurant_id`/`user_id`/`high_value_ack`), live server price recalculation, item delete & clear cart, cross-user cart isolation, mandatory `₹200×1 <= ₹300` / `₹200×2 > ₹300` / `₹200×2 <= ₹400` request-cap tests vs non-blocking profile `budget_inr` & informational `>₹2,000` flag, all 7 canonical allergens + implicit egg + unsupported `fish` on `Fish Fry` + `allergens=NULL` + 4-diet matrix + Jain `True`/`False`/`NULL` + closed `R013` + unavailable dish + mid-cart profile drift revalidation, `PENDING` confirmation invalidation across all 5 mutations (preserving `CONSUMED` & other users' `PENDING` rows and rolling back on failures), and SQL query-count assertion (`<= 3` statements, zero N+1).
+  - **Phase 3B PostgreSQL 16 Concurrency Tests (`tests/concurrency/test_cart_concurrency.py`, 5/5 PASS)**: 5 simultaneous same-dish additions from no-cart state (exact sum, strictly 1 cart & 1 item row), 5 simultaneous quantity updates, interleaved concurrent `replace_cart=true` across `R001`/`R085` preserving single-restaurant invariant, concurrent removal + additions, and 5 simultaneous ₹200 additions under `max_total_inr=300` (strictly 1 succeeds, 4 rejected with `REQUEST_BUDGET_EXCEEDED`, DB total never exceeds cap) + concurrent `PATCH` under cap.
+  - **Phase 3A Regression Tests (114/114 PASS)**: `test_safety_service.py` (`64/64`), `test_eta_service.py` (`25/25`), `test_catalog_api.py` (`25/25`).
   - **M1 Regression Tests (26/26 PASS)**: `test_security.py` (`17/17`), `test_auth.py` (`3/3`), `test_eval_token.py` (`3/3`), `test_profile_addresses.py` (`3/3`).
   - **Phase 1 Regression Tests (13/13 PASS)**: `test_health.py` (`3/3`), `test_migrations.py` (`1/1`), `test_schema.py` (`8/8`), `test_seed.py` (`1/1`).
 
@@ -294,8 +311,8 @@ Following an independent Phase 0 technical review, all five project documents we
 - `docker compose config --quiet`: **PASS**
 - Isolated Docker Compose stack (`-p twiggy-p1-verify`, ports `55432`/`18000`/`13000`, fresh volume `twiggy-p1-verify_postgres_data`): **PASS** (`postgres:16-alpine`, `backend`, `frontend` all built and reached `healthy`)
 - Docker PostgreSQL server & extension: **PASS** (`PostgreSQL 16.16 on aarch64-unknown-linux-musl`, `pg_trgm 1.6`, `120` restaurants / `3,000` dishes preserved)
-- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0002_fix_order_cascade_fks (head)`, `No new upgrade operations detected.` — zero new migrations needed for M1 or Phase 3A)
-- Docker Backend HTTP smoke tests (`:18000`): **PASS** (`/health` `200`, `/api/eval/token` -> `/api/restaurants` Bengaluru benchmark `R085`=20m/`R097`=24m/`R109`=25m, `/api/restaurants/R085/menu` `D2114`=20m, `/api/restaurants/R013/menu` `is_open=false` & `0/25` orderable, `fish` fail-closed `total=0`, `R999` `404`, invalid filter `422`, plus M1 auth/profile/address CRUD)
+- Docker `alembic upgrade head` & `alembic check`: **PASS** (`0002_fix_order_cascade_fks (head)`, `No new upgrade operations detected.` — zero new migrations needed for M1, Phase 3A, or Phase 3B)
+- Docker Backend HTTP smoke tests (`:18000`): **PASS** (`/health` `200`, M1 auth/profile/addresses, Phase 3A catalog & Bengaluru ETA benchmarks, and Phase 3B cart CRUD, request cap `REQUEST_BUDGET_EXCEEDED`, profile budget distinction, cross-restaurant `409`, failed/successful `replace_cart`, `ALLERGEN_BLOCKED`, remove & clear)
 - Docker Frontend HTTP & BFF cookie smoke tests (`:13000`): **PASS** (`/`, `/login`, `/register`, `/profile` all `200`; BFF login sets `HttpOnly` cookie with no raw JWT in body; authenticated `/api/profile` `200`; logout -> `/api/profile` `401`)
 - Frontend `npm audit`: **PASS (`found 0 vulnerabilities`)**
 - Frontend `tsc --noEmit` & `next build`: **PASS** (`0` errors, 13 routes compiled)
@@ -316,11 +333,11 @@ Following an independent Phase 0 technical review, all five project documents we
 3. **Dataset `intents.json` inconsistencies**: Intent `#6` names non-existent `"Spice House 7"` (`R007` is `"Dosa Junction 7"`); 5 intents (`#5`, `#15`, `#20`, `#29`, `#34`) request cuisines with `0` restaurants in their city; `intents.json` omits delivery coordinates (handled via deterministic city-centroid defaults).
 4. **Allergen catalog boundary**: The dataset only annotates 7 allergens and has no ingredients field (`Fish Fry` has `allergens: []`). Unsupported allergen requests fail closed (`ALLERGEN_UNVERIFIABLE`) rather than fabricating safety claims.
 5. **M1 in-memory rate limiter scope**: `SlidingWindowRateLimiter` for `POST /api/eval/token` is in-process per backend worker; multi-worker horizontal scaling would require a shared store post-hackathon.
-6. **Phase 3B/3C and M3–M6 unimplemented**: Cart APIs, order preview/placement, confirmations, order lifecycle, MCP server/tools, Genie agent, and M6 evaluation framework are intentionally deferred to subsequent milestones; dataset dishes have no `description` or `ingredients` column and none are fabricated.
+6. **Phase 3C and M3–M6 unimplemented**: Order preview, confirmation issuance, order placement, order lifecycle/cancellation, MCP server/tools, Genie agent, commerce UI, and M6 evaluation framework are intentionally deferred to subsequent milestones; dataset dishes have no `description` or `ingredients` column and none are fabricated.
 
 ---
 
 ## 9. Next Milestone
 
-**Phase 3B (M2 + M5): Persistent Cart Management & Cart-Boundary Safety Guardrails**  
-*(Phase 3A — Catalog Search, `SafetyGuardrailService` & `ETAService` — is completed and verified against PostgreSQL `16.16` with `153/153` tests passing and `0` npm vulnerabilities. Phase 3 overall remains in progress; stopping here and awaiting review before beginning Phase 3B.)*
+**Phase 3C (M2 + M5): Order Preview, Confirmation Snapshots, Order Placement & Lifecycle**  
+*(Phase 3A and Phase 3B are completed and verified against PostgreSQL `16.16` with `164/164` tests passing and `0` npm vulnerabilities. Phase 3 overall remains in progress; stopping here and awaiting review before beginning Phase 3C.)*
