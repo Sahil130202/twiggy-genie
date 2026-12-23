@@ -61,7 +61,14 @@ class Settings(BaseSettings):
     trusted_proxy_ips: str = Field(default="")
 
     # Commerce & safety guardrail thresholds
+    confirmation_ttl_seconds: int = Field(default=300, ge=1, le=3600)
     high_value_threshold_inr: int = Field(default=2000, gt=0, le=10_000_000)
+
+    # Deterministic order lifecycle simulator offsets (seconds after placed_at)
+    order_stage_accepted_sec: int = Field(default=15, ge=1, le=86400)
+    order_stage_preparing_sec: int = Field(default=30, ge=1, le=86400)
+    order_stage_ofd_sec: int = Field(default=60, ge=1, le=86400)
+    order_stage_delivered_sec: int = Field(default=90, ge=1, le=86400)
 
     @property
     def cors_origins_list(self) -> list[str]:

@@ -1,6 +1,6 @@
 # Twiggy Genie — System Architecture & Requirements Specification
 
-> **Status**: Phase 3A & Phase 3B (Catalog Search, Safety Foundation, ETA & Persistent Cart) Implemented & Verified (Phase 3C Orders/Lifecycle, M3–M6 Not Implemented)  
+> **Status**: Phase 3 (M2 + Core M5: Catalog, Safety, ETA, Persistent Cart & Complete Order Lifecycle) Implemented & Verified (M3 `/mcp`, M4 Genie Agent/UI, M6 Eval Not Implemented)  
 > **Architecture Pattern**: Modular Monolith Backend (FastAPI + Embedded `/mcp` Streamable HTTP Server + Genie Agent SSE) + Next.js Frontend + PostgreSQL 16  
 > **Key Principle**: **Single Enforcement Choke Point** — REST API, external MCP clients, and the Genie Web Agent all execute identical domain services and backend safety guardrails.
 
@@ -398,6 +398,15 @@ Implemented in `backend/app/services/cart_service.py`, `backend/app/schemas/cart
 - **Single-Restaurant & Atomic Replacement Semantics**: Adding an existing dish increments quantity (`<= 50`); adding from another restaurant returns `409 DIFFERENT_RESTAURANT_IN_CART` unless `replace_cart=true`. With `replace_cart=true`, all dish/restaurant/safety/budget validations execute before clearing existing items so failed replacements never destroy the cart.
 - **Pricing & Budget Separation**: All unit prices and totals are computed strictly from PostgreSQL `dishes.price` (`delivery_fee_inr = 0`, `tax_inr = 0`, `grand_total_inr = subtotal_inr`). Request-specific `max_total_inr` is a hard backend cap (`422 REQUEST_BUDGET_EXCEEDED`, full rollback). Persistent `users.budget_inr` and `high_value_threshold_inr` (`> ₹2,000`) are surfaced solely as informational indicators (`exceeds_profile_budget`, `requires_high_value_ack`) for Phase 3C checkout — never treated as hard cart caps or consumed during cart mutations.
 - **Deadlock-Free Lock Hierarchy & Confirmation Invalidation**: Every cart mutation acquires PostgreSQL locks in strict order: `users (FOR UPDATE, populate_existing=True)` -> `carts (FOR UPDATE)` -> `cart_items (ORDER BY dish_id ASC FOR UPDATE)` -> `order_confirmations (UPDATE status='INVALIDATED' WHERE user_id=:uid AND status='PENDING')`, guaranteeing zero duplicate `(cart_id, dish_id)` rows, zero budget-cap race bypasses, and cross-user confirmation isolation. `GET /api/cart` hydrates in `<= 3` SQL statements (zero N+1) and re-evaluates `SafetyGuardrailService` live against the current user profile.
+
+### 5.1.3 Implemented Order Preview, Confirmation, Placement & Lifecycle (Phase 3C)
+
+Implemented in `backend/app/services/{order_service,lifecycle_service}.py`, `backend/app/schemas/order.py`, and `backend/app/api/orders.py`:
+
+- **Endpoints**: Authenticated `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{order_id}`, and `POST /api/orders/{order_id}/cancel` with strict `extra="forbid"` schemas.
+- **Preview & Confirmation Binding**: Generates a CSPRNG UUID `confirmation_id` with 5-minute UTC TTL (`CONFIRMATION_TTL_SECONDS=300`) bound to a canonical SHA-256 `cart_snapshot_hash` covering user ID, restaurant ID/open state, full delivery address, sorted items (prices, `veg_type`, `jain_friendly`, `allergens` preserving `null` vs `[]`, availability), pricing totals, user profile (`diet`, canonical & unsupported allergens, `budget_inr`), and `request_max_total_inr`. The internal hash is stored in PostgreSQL and never exposed in API responses.
+- **ACID Placement & Durable Failure Transitions**: Locks strictly in order `users -> carts -> cart_items -> order_confirmations` (extending Phase 3B without cycles). Persists `EXPIRED` (`410 CONFIRMATION_EXPIRED`) and `INVALIDATED` (`409 CART_MODIFIED_SINCE_PREVIEW` / `422 REQUEST_BUDGET_EXCEEDED`) status transitions with an explicit commit before raising, while keeping `PENDING` intact when only explicit `high_value_ack` (`> ₹2,000`, `422 HIGH_VALUE_ACK_REQUIRED`) or `budget_override_ack` (`> users.budget_inr`, `422 BUDGET_EXCEEDED_ACK_REQUIRED`) is missing. Commits immutable `orders` + `order_items` snapshots + initial `PLACED` event + `CONSUMED` confirmation (`UNIQUE(confirmation_id)`) + cart clear atomically.
+- **Deterministic Lifecycle & Cancellation**: Row-locked (`SELECT ... FROM orders FOR UPDATE`) lazy progression (`15s` `ACCEPTED` -> `30s` `PREPARING` -> `60s` `OUT_FOR_DELIVERY` -> `90s` `DELIVERED`) using authoritative PostgreSQL `NOW()` (or injectable `app.state.clock` in tests), never skipping stages or emitting duplicates, sorted causally by `(occurred_at, LIFECYCLE_STATUS_RANK[status], id)`. Cancellation advances lifecycle first and succeeds strictly in `PLACED`/`ACCEPTED` (`409 ORDER_NOT_CANCELLABLE` otherwise) without restoring active cart items.
 
 ### 5.2 MCP Server & 8 Required Tools (`/mcp`)
 
