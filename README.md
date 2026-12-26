@@ -482,4 +482,29 @@ Following a read-only production-readiness audit of revision `8017d7b`, all four
 - **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
 
-**Status**: Mandatory milestones **M1–M6** and **Production-Hardening Wave 1 (all 4 P0 blockers)** are implemented and verified against PostgreSQL `16.16`. Ready for Wave 1 review before proceeding to Wave 2 (P1 hardening).
+---
+
+## 11. Production-Hardening Wave 2 (Batch A & Batch B Remediated)
+
+Following approval of Wave 1 (`9799505` / `bd32eee`), the **F-05 production header-secret refinement** and **Wave 2 Batch A & Batch B** P1 items were implemented and verified against PostgreSQL `16.16`:
+
+- **F-05 Refinement (`backend/app/core/security.py`, `backend/app/main.py`, `backend/app/api/eval_auth.py`)**: When `POST /api/eval/token` is explicitly enabled in `production` (`ENABLE_EVAL_TOKEN_ENDPOINT=true` + `ALLOW_EVAL_TOKEN_IN_PRODUCTION=true`), startup and request handling now strictly require a strong non-empty `EVAL_TOKEN_HEADER_SECRET` (`>= 32` chars, non-placeholder, `>= 8` unique chars). Normal production remains disabled by default; dedicated `evaluation` mode retains the original unauthenticated organiser contract.
+- **Batch A — API & Authentication Security**:
+  - **F-21 (`frontend/src/lib/bffSecurity.ts`, `frontend/src/lib/bff.ts`, `docker-compose.yml`)**: Enforced explicit production `APP_ORIGIN`, strict canonical scheme+host+port `Origin`/`Referer` + `Sec-Fetch-Site` fail-closed CSRF protection (rejecting missing `Origin`+`Referer`, cross-scheme, and cross-origin mutations with `403`), and trusted-proxy-gated `Secure` cookie resolution (`TRUST_PROXY_HEADERS`, `COOKIE_SECURE`).
+  - **F-22 (`frontend/next.config.ts`, `frontend/src/lib/bff.ts`, `frontend/src/app/api/auth/*`, `backend/app/main.py`)**: Added HTTP security headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), bounded BFF request body reading (`64 KB` JSON / `16 KB` chat -> `413`), upstream fetch timeouts (`15s` JSON / `120s` SSE -> `504`), restrictive CORS allow-lists, and disabled `/docs`/`/redoc`/`/openapi.json` in production.
+  - **F-07 (`backend/app/core/security.py`, `auth_service.py`, `eval_auth_service.py`, `api/auth.py`, `api/chat.py`, `api/orders.py`, `config.py`)**: Offloaded Argon2id hashing/verification via `asyncio.to_thread()` and added configurable per-IP + per-account login/register limits and per-user chat and order-preview limits (`429 RATE_LIMIT_EXCEEDED`).
+  - **F-08 (`backend/alembic/versions/0004_add_revoked_tokens.py`, `models/user.py`, `security.py`, `api/auth.py`, `mcp_server/middleware.py`, `frontend/src/app/api/auth/logout/route.ts`)**: Added additive `revoked_tokens` table keyed by `jti` and `POST /api/auth/logout` (wired through BFF logout); single-query auth checks reject revoked JWTs (`401`) on both REST and `/mcp` while preserving distinct sibling sessions.
+- **Batch B — Agent Reliability & Transaction Correctness**:
+  - **F-13 (`backend/app/agent/providers/{base,gemini,openai,anthropic,factory}.py`, `main.py`, `api/chat.py`)**: Cached and reused default provider clients across the FastAPI lifespan with clean `aclose()` shutdown, and added bounded exponential backoff with jitter (`llm_max_retries=2`, honoring `Retry-After`) strictly for transient read-only provider `429`/`5xx`/network errors (never retrying 4xx or MCP mutations).
+  - **F-14 (`backend/app/agent/orchestrator.py`, `api/chat.py`, `main.py`)**: Added reference-counted per-conversation turn serialization (`ConversationTurnLockManager` + `FOR UPDATE` conversation lock), `normalize_llm_history()` to coalesce orphaned `user` turns into Anthropic-safe alternating history, producer-task cancellation on ASGI `http.disconnect` to abort expensive in-flight LLM calls, and SSE `: keepalive\n\n` heartbeats.
+  - **F-01 (`backend/app/services/order_service.py`)**: Restricted `409 CONFIRMATION_ALREADY_USED` `IntegrityError` mapping strictly to PostgreSQL `23505` on `uq_orders_confirmation_id`, allowing unrelated DB constraint errors to surface as logged `500` errors.
+  - **F-02 (`backend/app/services/profile_service.py`)**: Locked `users` rows with `FOR UPDATE` during `update_user_profile()` (eliminating concurrent lost updates) and atomically invalidated `PENDING` `order_confirmations` whenever `diet`, `allergens`, `unsupported_allergens`, or `budget_inr` changes.
+
+### Wave 2 Verification Results (PostgreSQL `16.16`)
+- **Backend pytest suite**: **`292 passed`** (`0 failed`, `78.55s`), including `test_wave2_auth_api_security.py` (`3/3`), `test_wave2_agent_tx_reliability.py` (`8/8`), and `test_migrations.py` (`0004 -> 0003 -> 0002 -> base -> head`).
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Frontend tests, typecheck & build**: **`20/20 passed`** (`12` new BFF security/CSRF/header/heartbeat tests + `8` M4B tests), `tsc --noEmit` (`0` errors), `next build` (`PASS`).
+- **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`).
+- **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
+
+**Status**: Mandatory milestones **M1–M6**, **Wave 1 (all 4 P0 blockers)**, and **Wave 2 (Batch A & Batch B)** are implemented and verified against PostgreSQL `16.16`. Ready for Wave 2 review before proceeding to Wave 3.
