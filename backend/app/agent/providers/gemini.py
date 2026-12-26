@@ -82,7 +82,16 @@ class GeminiProvider(LLMProvider):
                             "content": [{"type": "text", "text": msg.content}],
                         }
                     )
+                emitted_signatures: set[str] = set()
                 for call in msg.tool_calls:
+                    if call.thought_signature and call.thought_signature not in emitted_signatures:
+                        steps.append(
+                            {
+                                "type": "thought",
+                                "signature": call.thought_signature,
+                            }
+                        )
+                        emitted_signatures.add(call.thought_signature)
                     steps.append(
                         {
                             "type": "function_call",
@@ -169,10 +178,15 @@ class GeminiProvider(LLMProvider):
         raw_steps = _step_attr(interaction, "steps") or []
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
+        last_thought_signature: str | None = None
 
         for step in raw_steps:
             step_type = _step_attr(step, "type")
-            if step_type == "function_call":
+            if step_type == "thought":
+                sig = _step_attr(step, "signature")
+                if isinstance(sig, str) and sig:
+                    last_thought_signature = sig
+            elif step_type == "function_call":
                 call_id = str(_step_attr(step, "id") or f"gemini_call_{uuid.uuid4().hex[:12]}")
                 call_name = str(_step_attr(step, "name") or "").strip()
                 raw_args = _step_attr(step, "arguments")
@@ -189,7 +203,12 @@ class GeminiProvider(LLMProvider):
                     )
                 if call_name:
                     tool_calls.append(
-                        ToolCall(id=call_id, name=call_name, arguments=args_dict)
+                        ToolCall(
+                            id=call_id,
+                            name=call_name,
+                            arguments=args_dict,
+                            thought_signature=last_thought_signature,
+                        )
                     )
             elif step_type == "model_output":
                 content_items = _step_attr(step, "content") or []
