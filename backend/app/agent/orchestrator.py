@@ -56,6 +56,25 @@ _REFUSAL_SEGMENT_RE = re.compile(
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\bRs)(?<!\bDr)(?<!\d)[.!?]+\s+")
 _PRICE_IN_TEXT_RE = re.compile(r"(?i)(?:₹|rs\.?|inr)\s*(\d{1,5})\b")
+_DISPLAY_PRICE_EXPR_RE = re.compile(
+    r"(?i)(?:₹|rs\.?|inr)\s*(\d{1,6})(?:\s*(?:[-–—]|\bto\b)\s*(?:(?:₹|rs\.?|inr)\s*)?(\d{1,6}))?\b"
+)
+_BUDGET_PRICE_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:under|below|within|budget|limit|cap|max(?:imum)?)\s+(?:of\s+|your\s+)?$"
+)
+_TOTAL_PRICE_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:sub\s*total|grand\s*total|order\s*total|total|bill|amount|payable|comes\s+to|equals)\s*[:=\-]?\s*$"
+)
+_QUANTITY_LINE_RE = re.compile(
+    r"(?i)(?:\b(?:x\s*\d+|\d+\s*x|qty|quantity|portions?|plates?|bowls?|orders?|two|three|four|five|ten)\b|×\s*\d+|\d+\s*×)"
+)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_EXPLICIT_REFUSAL_VERB_RE = re.compile(
+    r"(?i)\b(?:"
+    r"cannot|can'?t|unable\s+to|won'?t|will\s+not|"
+    r"refus(?:e|ing)|declin(?:e|ing)|prohibit(?:ed|s)?|not\s+safe|unsafe"
+    r")\b"
+)
 _CONFIRMATION_INVALIDATION_CODES: frozenset[str] = frozenset(
     {
         "CONFIRMATION_EXPIRED",
@@ -91,24 +110,14 @@ def _strip_markdown_inline(text: str) -> str:
     return re.sub(r"[*_`~]+", "", text)
 
 
-def _extract_grounded_menu_recommendations(
-    final_text: str,
+def _build_menu_lookup(
     menu_dishes_by_id: dict[str, dict[str, Any]],
-) -> tuple[list[str], list[str]]:
-    """Deterministically ground recommended dish IDs strictly from real `get_menu` payloads.
-
-    Returns `(surfaced_menu_dish_ids, grounded_recommended_dish_ids)`.
-    - Never fabricates an ID that was not returned by `get_menu` in this turn.
-    - Matches exact dish names (longest first, non-alphanumeric boundaries) against
-      non-refusal segments of `final_text`.
-    - Disambiguates duplicate names by active restaurant heading and mentioned price;
-      if ambiguity remains, fails closed by including ALL remaining matching rows so
-      independent database safety audits check every candidate.
-    """
-    surfaced_ids = sorted(menu_dishes_by_id.keys())
-    if not surfaced_ids or not final_text.strip():
-        return surfaced_ids, []
-
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    list[tuple[str, re.Pattern[str]]],
+    list[tuple[str, re.Pattern[str]]],
+]:
+    """Build deterministic dish-name (longest-first) and restaurant-name regex lookups."""
     dishes_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
     restaurant_names_lower: set[str] = set()
     for entry in menu_dishes_by_id.values():
@@ -120,7 +129,6 @@ def _extract_grounded_menu_recommendations(
         if rname:
             restaurant_names_lower.add(rname)
 
-    # Match longest dish names first so "Masala Dosa (Regular)" precedes "Masala Dosa".
     ordered_name_patterns: list[tuple[str, re.Pattern[str]]] = [
         (
             name_lower,
@@ -141,6 +149,270 @@ def _extract_grounded_menu_recommendations(
         )
         for rname in sorted(restaurant_names_lower, key=len, reverse=True)
     ]
+    return dishes_by_name, ordered_name_patterns, restaurant_patterns
+
+
+def _format_authoritative_price(prices: list[int]) -> str:
+    """Format one or more authoritative PostgreSQL dish prices in INR."""
+    unique = sorted(set(prices))
+    if len(unique) == 1:
+        return f"₹{unique[0]}"
+    return f"₹{unique[0]}–₹{unique[-1]}"
+
+
+def _reconcile_menu_recommendations(
+    final_text: str,
+    menu_dishes_by_id: dict[str, dict[str, Any]],
+    *,
+    active_max_total_inr: int | None = None,
+) -> str:
+    """Enforce authoritative PostgreSQL/menu prices and active request cap on displayed dishes.
+
+    Never trusts model-generated prices:
+    1. Any recommended bullet whose matching menu dish(es) all exceed `active_max_total_inr`
+       is omitted so over-cap items are never represented as compliant under the request cap.
+    2. For non-bullet prose mentioning an over-cap dish, replaces its price with the true
+       PostgreSQL price and marks it as exceeding the active limit (not recommended).
+    3. For every compliant dish line displaying a price, verifies the price against actual
+       `get_menu` PostgreSQL records and rewrites any misquoted model price to the exact
+       authoritative server price (while preserving valid multi-quantity subtotals and
+       budget references like 'under ₹350').
+    """
+    if not menu_dishes_by_id or not final_text.strip():
+        return final_text
+
+    dishes_by_name, ordered_name_patterns, restaurant_patterns = _build_menu_lookup(
+        menu_dishes_by_id
+    )
+    if not ordered_name_patterns:
+        return final_text
+
+    output_lines: list[str] = []
+    active_restaurant_names: set[str] = set()
+    kept_bullet_dishes = 0
+    omitted_over_cap_bullets = 0
+
+    for raw_line in final_text.splitlines():
+        clean_line = _strip_markdown_inline(raw_line).strip()
+        if not clean_line:
+            output_lines.append(raw_line)
+            continue
+
+        line_restaurants = {
+            rname
+            for rname, pat in restaurant_patterns
+            if pat.search(clean_line)
+        }
+        if line_restaurants:
+            active_restaurant_names = line_restaurants
+
+        # Do not alter explicit refusal lines.
+        if _REFUSAL_SEGMENT_RE.search(clean_line) and len(_SENTENCE_SPLIT_RE.split(clean_line)) == 1:
+            output_lines.append(raw_line)
+            continue
+
+        # Locate all non-overlapping dish-name spans directly on `raw_line` (longest first).
+        masked = list(raw_line)
+        dish_spans: list[tuple[int, int, str]] = []
+        for name_lower, pat in ordered_name_patterns:
+            current = "".join(masked)
+            for m in pat.finditer(current):
+                dish_spans.append((m.start(), m.end(), name_lower))
+                for idx in range(m.start(), m.end()):
+                    masked[idx] = " "
+
+        if not dish_spans:
+            output_lines.append(raw_line)
+            continue
+
+        dish_spans.sort(key=lambda item: item[0])
+        is_bullet = bool(_BULLET_LINE_RE.match(raw_line))
+        has_qty_marker = bool(_QUANTITY_LINE_RE.search(clean_line))
+
+        # Check whether this bullet line exclusively recommends over-cap dishes.
+        resolved_spans: list[tuple[int, int, str, list[dict[str, Any]], bool]] = []
+        any_compliant = False
+        any_over_cap = False
+        for d_start, d_end, name_lower in dish_spans:
+            candidates = list(dishes_by_name[name_lower])
+            if len(candidates) > 1 and active_restaurant_names:
+                by_rest = [
+                    c
+                    for c in candidates
+                    if str(c.get("restaurant_name") or "").strip().lower()
+                    in active_restaurant_names
+                ]
+                if by_rest:
+                    candidates = by_rest
+
+            all_prices = sorted(
+                {int(c["price"]) for c in candidates if isinstance(c.get("price"), int)}
+            )
+            if not all_prices:
+                resolved_spans.append((d_start, d_end, name_lower, candidates, False))
+                any_compliant = True
+                continue
+
+            if active_max_total_inr is not None:
+                compliant = [
+                    c
+                    for c in candidates
+                    if isinstance(c.get("price"), int) and c["price"] <= active_max_total_inr
+                ]
+                if not compliant:
+                    resolved_spans.append((d_start, d_end, name_lower, candidates, True))
+                    any_over_cap = True
+                else:
+                    resolved_spans.append((d_start, d_end, name_lower, compliant, False))
+                    any_compliant = True
+            else:
+                resolved_spans.append((d_start, d_end, name_lower, candidates, False))
+                any_compliant = True
+
+        if is_bullet and any_over_cap and not any_compliant:
+            omitted_over_cap_bullets += 1
+            continue
+
+        if is_bullet and any_compliant:
+            kept_bullet_dishes += 1
+
+        # Reconcile model-displayed prices in each dish span's trailing window.
+        replacements: list[tuple[int, int, str]] = []
+        for idx_span, (d_start, d_end, _name_lower, cands, is_over_cap) in enumerate(resolved_spans):
+            window_end = (
+                resolved_spans[idx_span + 1][0]
+                if idx_span + 1 < len(resolved_spans)
+                else len(raw_line)
+            )
+            auth_prices = sorted(
+                {int(c["price"]) for c in cands if isinstance(c.get("price"), int)}
+            )
+            if not auth_prices:
+                continue
+            auth_display = _format_authoritative_price(auth_prices)
+
+            replaced_in_span = False
+            for pm in _DISPLAY_PRICE_EXPR_RE.finditer(raw_line, d_end, window_end):
+                prefix_ctx = raw_line[max(0, pm.start() - 28) : pm.start()]
+                if _BUDGET_PRICE_CONTEXT_RE.search(prefix_ctx):
+                    continue
+                if _TOTAL_PRICE_CONTEXT_RE.search(prefix_ctx):
+                    continue
+
+                shown_lo = int(pm.group(1))
+                shown_hi = int(pm.group(2)) if pm.group(2) else None
+
+                if is_over_cap and active_max_total_inr is not None:
+                    replacements.append(
+                        (
+                            pm.start(),
+                            pm.end(),
+                            f"{auth_display} (exceeds ₹{active_max_total_inr} limit; not recommended)",
+                        )
+                    )
+                    replaced_in_span = True
+                    continue
+
+                if shown_hi is None:
+                    if shown_lo in auth_prices:
+                        continue
+                    # Preserve valid multi-quantity line totals (k * authoritative unit price).
+                    if has_qty_marker and any(
+                        p > 0 and shown_lo % p == 0 and 2 <= (shown_lo // p) <= 50
+                        for p in auth_prices
+                    ):
+                        continue
+                    replacements.append((pm.start(), pm.end(), auth_display))
+                    replaced_in_span = True
+                else:
+                    if shown_lo == auth_prices[0] and shown_hi == auth_prices[-1]:
+                        continue
+                    replacements.append((pm.start(), pm.end(), auth_display))
+                    replaced_in_span = True
+
+            if is_over_cap and active_max_total_inr is not None and not replaced_in_span:
+                replacements.append(
+                    (
+                        d_end,
+                        d_end,
+                        f" ({auth_display} — exceeds ₹{active_max_total_inr} limit; not recommended)",
+                    )
+                )
+
+        updated_line = raw_line
+        for r_start, r_end, r_text in sorted(replacements, key=lambda x: x[0], reverse=True):
+            updated_line = updated_line[:r_start] + r_text + updated_line[r_end:]
+        output_lines.append(updated_line)
+
+    if omitted_over_cap_bullets > 0 and kept_bullet_dishes == 0 and active_max_total_inr is not None:
+        output_lines.append(
+            f"Note: Items from this menu exceeding your ₹{active_max_total_inr} limit were omitted."
+        )
+
+    return "\n".join(output_lines)
+
+
+def _ensure_explicit_allergen_conflict_refusal(
+    final_text: str,
+    requested_allergen_conflicts: tuple[str, ...],
+) -> str:
+    """Guarantee an explicit natural-language refusal explaining the allergy conflict.
+
+    Runs strictly when `ConstraintTracker.detect_requested_allergen_conflicts`
+    deterministically detected an affirmative request conflicting with the user's
+    canonical allergen profile. Preserves the model's response untouched when it
+    already opens with an explicit allergy-conflict refusal.
+    """
+    if not requested_allergen_conflicts or not final_text.strip():
+        return final_text
+
+    # Inspect opening paragraph / first two sentences for an explicit refusal + allergy context.
+    opening = final_text.strip().split("\n\n", 1)[0]
+    conflict_terms = [c.replace("_", " ") for c in requested_allergen_conflicts]
+    conflict_mention_re = re.compile(
+        r"(?i)\b(?:"
+        + "|".join(
+            [r"allerg(?:y|ies|en|ic)"]
+            + [re.escape(term) for term in conflict_terms]
+        )
+        + r")\b"
+    )
+    if _EXPLICIT_REFUSAL_VERB_RE.search(opening) and conflict_mention_re.search(opening):
+        return final_text
+
+    if len(conflict_terms) == 1:
+        allergen_phrase = conflict_terms[0]
+    else:
+        allergen_phrase = ", ".join(conflict_terms[:-1]) + f" and {conflict_terms[-1]}"
+
+    refusal_prefix = (
+        f"I cannot recommend or order that dish because it conflicts with your "
+        f"{allergen_phrase} allergy profile.\n\n"
+    )
+    return refusal_prefix + final_text.lstrip()
+
+
+def _extract_grounded_menu_recommendations(
+    final_text: str,
+    menu_dishes_by_id: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Deterministically ground recommended dish IDs strictly from real `get_menu` payloads.
+
+    Returns `(surfaced_menu_dish_ids, grounded_recommended_dish_ids)`.
+    - Never fabricates an ID that was not returned by `get_menu` in this turn.
+    - Matches exact dish names (longest first, non-alphanumeric boundaries) against
+      non-refusal segments of `final_text`.
+    - Disambiguates duplicate names by active restaurant heading and mentioned price;
+      if ambiguity remains, fails closed by including ALL remaining matching rows so
+      independent database safety audits check every candidate.
+    """
+    surfaced_ids = sorted(menu_dishes_by_id.keys())
+    if not surfaced_ids or not final_text.strip():
+        return surfaced_ids, []
+
+    dishes_by_name, ordered_name_patterns, restaurant_patterns = _build_menu_lookup(
+        menu_dishes_by_id
+    )
 
     grounded_ids: list[str] = []
     seen_grounded: set[str] = set()
@@ -1202,6 +1474,28 @@ class GenieOrchestrator:
                         final_text = _FALLBACK_MAX_ITERATIONS_TEXT
 
                 assert final_text is not None
+                async with self._session_factory() as db:
+                    conv = await self._load_conversation(
+                        db, user_id=user_id, conversation_id=conversation_id
+                    )
+                    user = await self._load_live_user(db, user_id=user_id)
+                    final_active_cap = conv.active_max_total_inr
+                    final_allergen_conflicts = (
+                        self._constraints.detect_requested_allergen_conflicts(
+                            user_message,
+                            user.allergens or (),
+                        )
+                    )
+
+                final_text = _reconcile_menu_recommendations(
+                    final_text,
+                    menu_dishes_by_id,
+                    active_max_total_inr=final_active_cap,
+                )
+                final_text = _ensure_explicit_allergen_conflict_refusal(
+                    final_text,
+                    final_allergen_conflicts,
+                )
                 surfaced_menu_dish_ids, grounded_recommended_dish_ids = (
                     _extract_grounded_menu_recommendations(final_text, menu_dishes_by_id)
                 )

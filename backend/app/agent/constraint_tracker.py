@@ -628,15 +628,27 @@ class ConstraintTracker:
                 },
             )
 
-        # Authoritatively carry active_max_total_inr into add_to_cart and preview_order.
-        # The LLM can never drop or loosen the persisted spending cap.
+        # Authoritatively carry active_max_total_inr into cart/order mutations AND
+        # catalog lookups. Because every order requires quantity >= 1 with ₹0 fee/tax,
+        # no individual dish priced above active_max_total_inr can ever be compliant.
         active_cap = conversation.active_max_total_inr
-        if tool_name in {"add_to_cart", "preview_order"} and active_cap is not None:
-            llm_cap = args.get("max_total_inr")
-            if isinstance(llm_cap, int) and not isinstance(llm_cap, bool) and llm_cap > 0:
-                args["max_total_inr"] = min(llm_cap, active_cap)
-            else:
-                args["max_total_inr"] = active_cap
+        if active_cap is not None:
+            if tool_name in {"add_to_cart", "preview_order"}:
+                llm_cap = args.get("max_total_inr")
+                if isinstance(llm_cap, int) and not isinstance(llm_cap, bool) and llm_cap > 0:
+                    args["max_total_inr"] = min(llm_cap, active_cap)
+                else:
+                    args["max_total_inr"] = active_cap
+            elif tool_name in {"search_restaurants", "get_menu"}:
+                llm_dish_cap = args.get("max_dish_price")
+                if (
+                    isinstance(llm_dish_cap, int)
+                    and not isinstance(llm_dish_cap, bool)
+                    and llm_dish_cap > 0
+                ):
+                    args["max_dish_price"] = min(llm_dish_cap, active_cap)
+                else:
+                    args["max_dish_price"] = active_cap
 
         return ToolConstraintOutcome(allowed=True, arguments=args)
 

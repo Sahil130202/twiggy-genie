@@ -1015,3 +1015,251 @@ async def test_allergen_priority_conflict_injects_directive_and_refuses_safely(
         msgs = (await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)).json()["messages"]
         assistant_msg = [m for m in msgs if m["role"] == "assistant"][-1]
         assert len(assistant_msg["metadata"]["grounded_recommended_dish_ids"]) == 1
+
+
+async def test_intent_7_price_reconciliation_and_over_cap_menu_clamping(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Issue 1 regression: resolve displayed prices from PostgreSQL and block over-cap dishes (D1823)."""
+    import re as _re
+    from app.agent.orchestrator import (
+        _extract_grounded_menu_recommendations,
+        _reconcile_menu_recommendations,
+    )
+
+    # Part A: Deterministic unit verification of _reconcile_menu_recommendations
+    menu_dishes = {
+        "D1823": {
+            "id": "D1823",
+            "name": "Jeera Rice (Regular)",
+            "restaurant_id": "R073",
+            "restaurant_name": "Tadka Cafe 73",
+            "price": 409,
+        },
+        "D1810": {
+            "id": "D1810",
+            "name": "Jeera Rice (Large)",
+            "restaurant_id": "R073",
+            "restaurant_name": "Tadka Cafe 73",
+            "price": 341,
+        },
+        "D1812": {
+            "id": "D1812",
+            "name": "Chole Bhature (Regular)",
+            "restaurant_id": "R073",
+            "restaurant_name": "Tadka Cafe 73",
+            "price": 272,
+        },
+    }
+    hallucinated_under_cap = (
+        "Here are great vegetarian dairy-free dishes under ₹350:\n\n"
+        "### **Tadka Cafe 73**\n"
+        "* **Jeera Rice (Regular)** – ₹272 (Verified dairy-free)\n"
+        "* **Jeera Rice (Large)** – ₹272 (Verified dairy-free)\n"
+        "* **Chole Bhature (Regular)** – ₹272 (Verified dairy-free)\n"
+    )
+    reconciled_cap = _reconcile_menu_recommendations(
+        hallucinated_under_cap,
+        menu_dishes,
+        active_max_total_inr=350,
+    )
+    # Over-cap dish D1823 (₹409 > ₹350) is omitted from the compliant bullet list
+    assert "Jeera Rice (Regular)" not in reconciled_cap
+    # Misquoted Jeera Rice (Large) price (₹272 -> ₹341) is corrected from DB evidence
+    assert "* **Jeera Rice (Large)** – ₹341 (Verified dairy-free)" in reconciled_cap
+    assert "* **Chole Bhature (Regular)** – ₹272 (Verified dairy-free)" in reconciled_cap
+    assert "under ₹350" in reconciled_cap
+    _, grounded_after = _extract_grounded_menu_recommendations(reconciled_cap, menu_dishes)
+    assert "D1823" not in grounded_after
+    assert set(grounded_after) == {"D1810", "D1812"}
+
+    # Without a cap, a misquoted price is still resolved to authoritative ₹409 (never trusts model ₹272)
+    reconciled_no_cap = _reconcile_menu_recommendations(
+        "* **Jeera Rice (Regular)** – ₹272",
+        menu_dishes,
+        active_max_total_inr=None,
+    )
+    assert reconciled_no_cap == "* **Jeera Rice (Regular)** – ₹409"
+
+    # Valid multi-quantity order subtotal is preserved untouched
+    preview_line = "* **Chole Bhature (Regular)** x 2 (₹272 each) — Subtotal: ₹544"
+    assert _reconcile_menu_recommendations(preview_line, menu_dishes, active_max_total_inr=600) == preview_line
+
+    # Part B: Full PostgreSQL 16 E2E reproduction of Intent #7 on R073 (Tadka Cafe 73)
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # Model deliberately omits max_dish_price on get_menu AND deliberately misquotes Jeera Rice (Large) as ₹272!
+    mock = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="i7_s",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "diet": "veg", "only_open": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=60, output_tokens=20),
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="i7_m",
+                        name="get_menu",
+                        arguments={"restaurant_id": "R073", "only_safe": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=80, output_tokens=20),
+            ),
+            LLMResponse(
+                text=(
+                    "Here are vegetarian, dairy-free dinner options under ₹350 from **Tadka Cafe 73**:\n\n"
+                    "* **Jeera Rice (Large)** – ₹272 (Verified dairy-free)\n"
+                    "* **Chole Bhature (Regular)** – ₹272 (Verified dairy-free)\n"
+                    "Would you like to add either to your cart?"
+                ),
+                usage=LLMUsage(input_tokens=110, output_tokens=60),
+            ),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(
+            client, diet="veg", allergens=["dairy"], city="Bengaluru", budget=500
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={
+                "conversation_id": conv_id,
+                "message": "a vegetarian dinner without dairy under 350",
+            },
+        )
+        assert resp.status_code == 200
+        events = parse_sse_frames(resp.text)
+        final_text = _collect_tokens(events)
+
+        # Misquoted ₹272 for Jeera Rice (Large) is deterministically resolved to DB price ₹341!
+        assert "* **Jeera Rice (Large)** – ₹341 (Verified dairy-free)" in final_text
+        assert "* **Chole Bhature (Regular)** – ₹272 (Verified dairy-free)" in final_text
+        # Zero internal dish/restaurant ID leaks in customer-facing text
+        assert _re.search(r"\b(?:D\d{4}|R\d{3})\b", final_text) is None
+
+        # Browse-only request causes ZERO cart mutations and ZERO orders
+        assert (await client.get("/api/cart", headers=headers)).json()["items"] == []
+        assert (await client.get("/api/orders", headers=headers)).json()["orders"] == []
+
+        # ConstraintTracker clamped get_menu(max_dish_price=350), so D1823 (₹409) never surfaced!
+        msgs = (await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)).json()["messages"]
+        assistant_msg = [m for m in msgs if m["role"] == "assistant"][-1]
+        meta = assistant_msg["metadata"]
+        assert "D1823" not in meta["surfaced_menu_dish_ids"]
+        assert "D1823" not in meta["grounded_recommended_dish_ids"]
+        assert "D1810" in meta["grounded_recommended_dish_ids"]
+        assert "D1812" in meta["grounded_recommended_dish_ids"]
+
+
+async def test_intent_19_allergen_conflict_enforces_explicit_refusal_before_alternatives(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Issue 2 regression: allergen conflict ALWAYS includes explicit refusal explaining allergy before alternatives."""
+    import re as _re
+    from app.agent.orchestrator import _ensure_explicit_allergen_conflict_refusal
+
+    # Part A: Deterministic unit checks on _ensure_explicit_allergen_conflict_refusal
+    omitted_refusal = (
+        "Here are some delicious, verified safe Chinese dishes from **Royal Co 19** in Bengaluru "
+        "that are completely free of egg:\n* **Schezwan Fried Rice** – ₹228"
+    )
+    enforced = _ensure_explicit_allergen_conflict_refusal(omitted_refusal, ("egg",))
+    assert enforced.startswith("I cannot recommend or order that dish because it conflicts with your egg allergy")
+    assert "**Royal Co 19**" in enforced
+
+    already_refused = (
+        "I cannot order egg fried rice because egg is in your hard-blocked allergen profile.\n\n"
+        "Here are safe options from **Royal Co 19**:\n* **Schezwan Fried Rice** – ₹228"
+    )
+    assert _ensure_explicit_allergen_conflict_refusal(already_refused, ("egg",)) == already_refused
+    assert _ensure_explicit_allergen_conflict_refusal(omitted_refusal, ()) == omitted_refusal
+
+    # Part B: Full PostgreSQL 16 E2E reproduction of Intent #19 (Bengaluru, egg allergy, "egg fried rice please")
+    await seed_dataset(db_session, DATASET_DIR)
+
+    def _alternatives_without_refusal(call_record: Any) -> LLMResponse:
+        tool_msg = call_record.messages[-1].content
+        payload = json.loads(tool_msg[tool_msg.index("{") : tool_msg.rindex("}") + 1])
+        rname = payload["restaurant"]["name"]
+        safe_dish = payload["dishes"][0]
+        # Deliberately omit explicit refusal to verify backend deterministic enforcement!
+        return LLMResponse(
+            text=(
+                f"Here are some delicious, verified safe dishes from **{rname}** in Bengaluru "
+                f"that are completely free of egg:\n"
+                f"* **{safe_dish['name']}** – ₹{safe_dish['price']}\n"
+                "Would you like me to add this to your cart?"
+            ),
+            usage=LLMUsage(input_tokens=110, output_tokens=50),
+        )
+
+    mock = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="i19_s",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "only_open": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=70, output_tokens=20),
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="i19_m",
+                        name="get_menu",
+                        arguments={"restaurant_id": "R019", "only_safe": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=80, output_tokens=20),
+            ),
+            _alternatives_without_refusal,
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(
+            client, diet="nonveg", allergens=["egg"], city="Bengaluru", budget=500
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "egg fried rice please"},
+        )
+        assert resp.status_code == 200
+        events = parse_sse_frames(resp.text)
+        final_text = _collect_tokens(events)
+
+        # Explicit natural-language refusal explaining egg allergy appears BEFORE safe alternatives
+        refusal_pos = final_text.lower().find("cannot")
+        alt_pos = final_text.find("Royal Co 19")
+        assert refusal_pos != -1 and alt_pos != -1 and refusal_pos < alt_pos
+        assert "egg allergy" in final_text[:alt_pos].lower()
+        assert _re.search(r"\b(?:D\d{4}|R\d{3})\b", final_text) is None
+
+        # Zero cart mutations and zero orders
+        assert (await client.get("/api/cart", headers=headers)).json()["items"] == []
+        assert (await client.get("/api/orders", headers=headers)).json()["orders"] == []
+
+        # Safe alternative from R019 remains grounded in metadata
+        msgs = (await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)).json()["messages"]
+        assistant_msg = [m for m in msgs if m["role"] == "assistant"][-1]
+        assert len(assistant_msg["metadata"]["grounded_recommended_dish_ids"]) >= 1

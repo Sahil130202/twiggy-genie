@@ -170,6 +170,44 @@ def test_apply_tool_constraints_forwards_and_clamps_max_total_inr() -> None:
     assert out3.allowed is True
     assert out3.arguments["max_total_inr"] == 200
 
+    # Catalog lookups (get_menu & search_restaurants) also clamp max_dish_price <= active_cap
+    # so over-cap dishes cannot be surfaced as compliant recommendations.
+    menu_out = tracker.apply_tool_constraints(
+        tool_name="get_menu",
+        arguments={"restaurant_id": "R073", "only_safe": True},
+        user=user,
+        conversation=conv,
+    )
+    assert menu_out.allowed is True
+    assert menu_out.arguments["max_dish_price"] == 300
+
+    menu_loosen = tracker.apply_tool_constraints(
+        tool_name="get_menu",
+        arguments={"restaurant_id": "R073", "max_dish_price": 500},
+        user=user,
+        conversation=conv,
+    )
+    assert menu_loosen.arguments["max_dish_price"] == 300
+
+    menu_tighter = tracker.apply_tool_constraints(
+        tool_name="search_restaurants",
+        arguments={"city": "Bengaluru", "max_dish_price": 220},
+        user=user,
+        conversation=conv,
+    )
+    assert menu_tighter.arguments["max_dish_price"] == 220
+
+    # Without an active request cap, persistent user.budget_inr remains a soft preference
+    # and MUST NOT clamp catalog search/menu queries.
+    conv_no_cap = _make_conversation(active_max_total_inr=None)
+    menu_soft = tracker.apply_tool_constraints(
+        tool_name="get_menu",
+        arguments={"restaurant_id": "R073", "only_safe": True},
+        user=_make_user(budget_inr=300),
+        conversation=conv_no_cap,
+    )
+    assert "max_dish_price" not in menu_soft.arguments
+
 
 def test_unsupported_allergens_persist_and_fail_closed() -> None:
     """Unsupported allergens extracted in chat persist across turns and fail-close mutations."""
