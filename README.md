@@ -464,4 +464,22 @@ GEMINI_API_KEY="<your-key>" \
   PYTHONPATH=. backend/.venv/bin/python -m eval.run_eval --provider gemini --concurrency 2 --retry 2 --output-dir eval/results/live_run
 ```
 
-**Status**: All mandatory hackathon milestones **M1–M6** are implemented and verified (including the live 40-intent Gemini evaluation against PostgreSQL `16.16` with `0` safety violations). Ready for deployment review; optional bonus features are not started.
+---
+
+## 10. Production-Hardening Wave 1 (P0 Blockers Remediated)
+
+Following a read-only production-readiness audit of revision `8017d7b`, all four identified **P0 blockers** have been resolved and verified against PostgreSQL `16.16`:
+
+- **F-18 — SSE DB Connection-Pool Self-Deadlock (`backend/app/api/chat.py`)**: Refactored `POST /api/chat/stream` to authenticate the caller and verify/create the owned conversation inside a short-lived `AsyncSession` (explicitly rolling back read-only lookups and closing the session **before** `StreamingResponse` starts), passing only plain immutable values (`user_id`, `conversation_id`, `bearer_token`, `user_message`) into the stream generator. Verified with `tests/concurrency/test_sse_pool_concurrency.py` (`db_pool_size=2, db_max_overflow=0`, `12` concurrent overlapping SSE streams executing real MCP tool calls -> `12/12` completed, `0` `QueuePool` timeouts, `0` checked-out connections at barrier, `0` `idle in transaction` sessions in `pg_stat_activity`).
+- **F-06 — Shared Loopback MCP Rate-Limit Bucket (`backend/app/mcp_server/middleware.py`)**: Switched authenticated `/mcp` rate limiting to per-user keys (`mcp:user:{user_id}`) after cryptographic JWT + live PostgreSQL user verification, while isolating missing, malformed, invalid-signature, expired, and deleted-user traffic into an IP-based bucket (`mcp:unauth:ip:{client_ip}`, trusted-proxy aware). Verified with `tests/concurrency/test_mcp_rate_limit_isolation.py` (`10` concurrent users executing `350` HTTP `/mcp` requests / `140` tool calls over loopback under default `300 req/min` limits with zero cross-user starvation; abusive user reliably receives `429 RATE_LIMIT_EXCEEDED` without impacting other users; unauthenticated/deleted-user floods hit IP `429` without blocking valid users).
+- **F-04 — Production JWT Secret Bypass (`backend/app/core/security.py`, `backend/app/main.py`, `docker-compose.yml`)**: Removed the hardcoded fallback JWT secret from `docker-compose.yml`, expanded production secret checks (`ENVIRONMENT=production`/`prod`) to reject known committed dev/test/eval secrets, `dev-only`/`replace-before-production`/placeholder markers, and low-entropy strings (`< 8` unique chars), and enforced eager startup validation during FastAPI `lifespan`. Verified with `tests/unit/test_security.py` and `tests/integration/test_production_hardening.py`.
+- **F-05 — Eval-Token Endpoint Production Fail-Closed & Cleanup (`backend/app/core/config.py`, `backend/app/api/eval_auth.py`, `backend/app/services/eval_auth_service.py`, `docker-compose.yml`)**: Made `POST /api/eval/token` fail closed (`403 ENDPOINT_DISABLED`) in `production`/`prod` by default (even if `ENABLE_EVAL_TOKEN_ENDPOINT=true` was copied from a dev template, requiring explicit `ALLOW_EVAL_TOKEN_IN_PRODUCTION=true` opt-in), preserved the exact unauthenticated hackathon contract in `evaluation`/`development`/`test` environments (with optional `EVAL_TOKEN_HEADER_SECRET` header only when explicitly configured), kept rate limits active, and added `cleanup_expired_eval_users()` + CLI (`python -m app.services.eval_auth_service`) to safely cascade-delete expired `is_eval_user=true` rows while preserving regular users, unexpired eval users, and `tool_audit_logs` (`ON DELETE SET NULL`).
+
+### Wave 1 Verification Results (PostgreSQL `16.16`)
+- **Backend pytest suite**: **`281 passed`** (`0 failed`, `73.91s`), including `18/18` new Wave 1 tests (`test_sse_pool_concurrency.py`, `test_mcp_rate_limit_isolation.py`, `test_production_hardening.py`).
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Frontend tests, typecheck & build**: **`8/8 passed`**, `tsc --noEmit` (`0` errors), `next build` (`PASS`).
+- **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`).
+- **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
+
+**Status**: Mandatory milestones **M1–M6** and **Production-Hardening Wave 1 (all 4 P0 blockers)** are implemented and verified against PostgreSQL `16.16`. Ready for Wave 1 review before proceeding to Wave 2 (P1 hardening).
