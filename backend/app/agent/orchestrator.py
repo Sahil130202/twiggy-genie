@@ -2,7 +2,8 @@
 
 import asyncio
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
 import logging
@@ -38,6 +39,75 @@ logger = logging.getLogger(__name__)
 
 _HISTORY_MESSAGE_LIMIT = 40
 _TOKEN_CHUNK_CHARS = 48
+
+
+class ConversationTurnLockManager:
+    """Reference-counted per-conversation asyncio.Lock manager (zero key leak, F-14).
+
+    Serializes concurrent `POST /api/chat/stream` turns on the same `conversation_id`
+    so history loading, `ConstraintTracker`, and `ConfirmationGate` state transitions
+    never race or overwrite each other.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[uuid.UUID, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def acquire(self, conversation_id: uuid.UUID) -> AsyncIterator[None]:
+        lock, waiters = self._locks.get(conversation_id, (asyncio.Lock(), 0))
+        self._locks[conversation_id] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            cur_lock, cur_waiters = self._locks[conversation_id]
+            if cur_waiters <= 1:
+                self._locks.pop(conversation_id, None)
+            else:
+                self._locks[conversation_id] = (cur_lock, cur_waiters - 1)
+
+    @property
+    def active_lock_count(self) -> int:
+        return len(self._locks)
+
+
+def normalize_llm_history(
+    prior_messages: Sequence[LLMMessage],
+    current_user_message: str,
+) -> list[LLMMessage]:
+    """Normalize persisted chat history into strictly alternating user/assistant turns (F-14).
+
+    Protects against interrupted/disconnected turns that persisted a `user` message
+    without an `assistant` reply (which would otherwise emit consecutive `user`
+    messages and fail Anthropic's strict alternating-role validation with HTTP 400):
+    1. Drops any leading `assistant` messages (e.g., if history limit sliced mid-pair).
+    2. Coalesces consecutive same-role messages with `\\n\\n` without fabricating
+       synthetic assistant claims.
+    3. Appends or merges `current_user_message` so the returned sequence always starts
+       and ends with `role="user"` and never contains adjacent identical roles.
+    """
+    normalized: list[LLMMessage] = []
+    for msg in prior_messages:
+        if msg.role not in ("user", "assistant"):
+            continue
+        if not normalized and msg.role == "assistant":
+            continue
+        if normalized and normalized[-1].role == msg.role:
+            merged = "\n\n".join(
+                part for part in (normalized[-1].content, msg.content) if part
+            )
+            normalized[-1] = LLMMessage(role=msg.role, content=merged)
+        else:
+            normalized.append(LLMMessage(role=msg.role, content=msg.content))
+
+    if normalized and normalized[-1].role == "user":
+        merged = "\n\n".join(
+            part for part in (normalized[-1].content, current_user_message) if part
+        )
+        normalized[-1] = LLMMessage(role="user", content=merged)
+    else:
+        normalized.append(LLMMessage(role="user", content=current_user_message))
+    return normalized
 _FALLBACK_MAX_ITERATIONS_TEXT = (
     "I reached the maximum number of tool steps for this request. "
     "Please review the results so far or clarify what you would like to do next."
@@ -622,15 +692,15 @@ class GenieOrchestrator:
         *,
         user_id: uuid.UUID,
         conversation_id: uuid.UUID,
+        for_update: bool = False,
     ) -> Conversation:
-        conv = (
-            await session.execute(
-                select(Conversation).where(
-                    Conversation.id == conversation_id,
-                    Conversation.user_id == user_id,
-                )
-            )
-        ).scalar_one_or_none()
+        stmt = select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        conv = (await session.execute(stmt)).scalar_one_or_none()
         if conv is None:
             raise AppError(
                 code="RESOURCE_NOT_FOUND",
@@ -724,10 +794,13 @@ class GenieOrchestrator:
                 "usage_available": (in_toks is not None or out_toks is not None),
             }
 
-        # Step 1: Load conversation, persist user message, update ConstraintTracker + ConfirmationGate.
+        # Step 1: Load conversation (row-locked), persist user message, update ConstraintTracker + ConfirmationGate.
         async with self._session_factory() as db:
             conv = await self._load_conversation(
-                db, user_id=user_id, conversation_id=conversation_id
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                for_update=True,
             )
             user = await self._load_live_user(db, user_id=user_id)
 
@@ -818,11 +891,11 @@ class GenieOrchestrator:
                 },
             )
 
-        # Build provider-neutral message history for this turn.
-        llm_messages: list[LLMMessage] = [
-            *prior_messages,
-            LLMMessage(role="user", content=user_message),
-        ]
+        # Build normalized alternating provider-neutral message history for this turn (F-14).
+        llm_messages: list[LLMMessage] = normalize_llm_history(
+            prior_messages,
+            user_message,
+        )
 
         # Step 2: Open authenticated official MCPToolBridge strictly to `/mcp`.
         try:
@@ -1433,8 +1506,7 @@ class GenieOrchestrator:
                         + "\n\n".join(turn_tool_summaries)
                     )
                     synthesis_messages: list[LLMMessage] = [
-                        *prior_messages,
-                        LLMMessage(role="user", content=user_message),
+                        *normalize_llm_history(prior_messages, user_message),
                         LLMMessage(
                             role="assistant",
                             content="I have gathered the verified backend tool results for your request.",

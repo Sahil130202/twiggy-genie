@@ -1,7 +1,7 @@
 """Google Gemini LLM provider adapter using the official `google-genai` Interactions API."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 import uuid
 
@@ -17,7 +17,11 @@ from app.agent.providers.base import (
     ToolCall,
     ToolDeclaration,
     clone_tool_schema,
+    is_transient_http_status,
+    is_transient_network_exception,
     parse_optional_token_count,
+    parse_retry_after_seconds,
+    run_with_transient_retry,
 )
 
 
@@ -25,6 +29,30 @@ def _step_attr(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _extract_gemini_error_status(exc: BaseException) -> tuple[int | None, float | None]:
+    """Extract HTTP status code and optional Retry-After from Gemini SDK or HTTP errors."""
+    status_code: int | None = None
+    retry_after: float | None = None
+
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            status_code = val
+            break
+
+    response = getattr(exc, "response", None)
+    if response is not None:
+        if status_code is None:
+            resp_status = getattr(response, "status_code", None)
+            if isinstance(resp_status, int):
+                status_code = resp_status
+        headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            retry_after = parse_retry_after_seconds(headers.get("retry-after"))
+
+    return status_code, retry_after
 
 
 class GeminiProvider(LLMProvider):
@@ -36,12 +64,21 @@ class GeminiProvider(LLMProvider):
         api_key: str,
         model: str = "gemini-helium",
         timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.5,
+        retry_max_delay_seconds: float = 5.0,
         client: Any | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._api_key = api_key.strip()
         self._model = model.strip() or "gemini-helium"
         self._timeout_seconds = timeout_seconds
+        self._max_retries = max(0, max_retries)
+        self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
+        self._retry_max_delay_seconds = max(0.0, retry_max_delay_seconds)
         self._client = client
+        self._owns_client = client is None
+        self._sleep_fn = sleep_fn
 
     @property
     def provider_name(self) -> str:
@@ -122,7 +159,26 @@ class GeminiProvider(LLMProvider):
                 message="Gemini API key is not configured. Set GEMINI_API_KEY.",
             )
         self._client = genai.Client(api_key=self._api_key)
+        self._owns_client = True
         return self._client
+
+    async def aclose(self) -> None:
+        """Close the owned google-genai async/sync client cleanly on shutdown (F-13)."""
+        if not self._owns_client or self._client is None:
+            return
+        client = self._client
+        self._client = None
+        aio_client = getattr(client, "aio", None)
+        if aio_client is not None and hasattr(aio_client, "aclose"):
+            try:
+                await aio_client.aclose()
+            except Exception:
+                pass
+        if hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
 
     async def generate(
         self,
@@ -149,10 +205,32 @@ class GeminiProvider(LLMProvider):
         if tools_payload:
             kwargs["tools"] = tools_payload
 
-        try:
-            interaction = await asyncio.wait_for(
+        def _classify(exc: BaseException) -> tuple[bool, float | None]:
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+                return False, None
+            if isinstance(exc, LLMProviderError):
+                return False, None
+            if is_transient_network_exception(exc):
+                return True, None
+            status_code, retry_after = _extract_gemini_error_status(exc)
+            if is_transient_http_status(status_code):
+                return True, retry_after
+            return False, None
+
+        async def _attempt() -> Any:
+            return await asyncio.wait_for(
                 client.aio.interactions.create(**kwargs),
                 timeout=effective_timeout + 1.0,
+            )
+
+        try:
+            interaction = await run_with_transient_retry(
+                _attempt,
+                max_retries=self._max_retries,
+                base_delay_seconds=self._retry_base_delay_seconds,
+                max_delay_seconds=self._retry_max_delay_seconds,
+                classify_retryable=_classify,
+                sleep_fn=self._sleep_fn,
             )
         except (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException) as exc:
             raise LLMProviderError(

@@ -2,13 +2,14 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+import time
 import uuid
 
 from fastapi import APIRouter, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from app.agent.orchestrator import GenieOrchestrator
+from app.agent.orchestrator import ConversationTurnLockManager, GenieOrchestrator
 from app.agent.providers.base import LLMProvider, LLMProviderError
 from app.agent.providers.factory import create_llm_provider
 from app.api.deps import SettingsDep
@@ -20,13 +21,21 @@ from app.schemas.chat import ChatStreamRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+_STREAM_END = object()
+_DISCONNECT_POLL_SECONDS = 0.2
+
 
 def _resolve_llm_provider(request: Request) -> LLMProvider:
-    """Resolve app-injected LLM provider (e.g. test MockLLMProvider) or configured provider."""
+    """Resolve test-injected provider or reuse lifespan-cached configured provider (F-13)."""
     override = getattr(request.app.state, "llm_provider", None)
     if override is not None:
         return override
-    return create_llm_provider(request.app.state.settings)
+    cached = getattr(request.app.state, "_cached_llm_provider", None)
+    if cached is not None:
+        return cached
+    created = create_llm_provider(request.app.state.settings)
+    request.app.state._cached_llm_provider = created
+    return created
 
 
 @router.post("/stream")
@@ -102,19 +111,58 @@ async def stream_chat(
         provider=provider,
     )
 
+    conversation_locks: ConversationTurnLockManager = getattr(
+        request.app.state, "conversation_locks", None
+    ) or ConversationTurnLockManager()
+    heartbeat_interval = settings.sse_heartbeat_interval_seconds
+    poll_interval = min(_DISCONNECT_POLL_SECONDS, heartbeat_interval)
+
     async def _event_stream() -> AsyncIterator[str]:
+        queue: asyncio.Queue[object] = asyncio.Queue()
+
+        async def _produce() -> None:
+            try:
+                async with conversation_locks.acquire(conversation_id):
+                    async for sse_event in orchestrator.stream_turn(
+                        user_id=user_id,
+                        bearer_token=bearer_token,
+                        conversation_id=conversation_id,
+                        user_message=user_message,
+                    ):
+                        await queue.put(sse_event.encode())
+            except asyncio.CancelledError:
+                raise
+            finally:
+                await queue.put(_STREAM_END)
+
+        producer_task = asyncio.create_task(_produce())
+        last_emit_at = time.monotonic()
+
         try:
-            async for sse_event in orchestrator.stream_turn(
-                user_id=user_id,
-                bearer_token=bearer_token,
-                conversation_id=conversation_id,
-                user_message=user_message,
-            ):
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=poll_interval)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    now_mono = time.monotonic()
+                    if now_mono - last_emit_at >= heartbeat_interval:
+                        last_emit_at = now_mono
+                        yield ": keepalive\n\n"
+                    continue
+
+                if item is _STREAM_END:
+                    break
                 if await request.is_disconnected():
                     break
-                yield sse_event.encode()
+                last_emit_at = time.monotonic()
+                yield str(item)
         except asyncio.CancelledError:
             return
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                await asyncio.gather(producer_task, return_exceptions=True)
 
     return StreamingResponse(
         _event_stream(),

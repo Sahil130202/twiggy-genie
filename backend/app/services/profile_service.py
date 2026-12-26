@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import CITY_CENTROIDS, partition_allergens
 from app.core.errors import AppError
+from app.models.order import OrderConfirmation
 from app.models.user import User, UserAddress
 from app.schemas.profile import (
     AddressCreateRequest,
@@ -51,6 +52,14 @@ async def update_user_profile(
 ) -> User:
     """Apply deterministic partial update to the authenticated user's profile.
 
+    Concurrency & checkout integrity (F-02):
+    - Acquires a row-level lock on `users` (`FOR UPDATE`) consistent with the
+      global `users -> ... -> order_confirmations` lock hierarchy.
+    - Whenever safety or budget preferences (`diet`, `allergens`,
+      `unsupported_allergens`, `budget_inr`) actually change, atomically marks
+      all `PENDING` `order_confirmations` for this user as `INVALIDATED` so
+      toggling preferences away and back cannot resurrect a stale confirmation.
+
     Allergen update rules:
     - Omitted fields remain untouched.
     - Updating `allergens` alone partitions input into canonical vs unsupported, sets
@@ -61,18 +70,41 @@ async def update_user_profile(
     - Updating both `allergens` and `unsupported_allergens` partitions their union and
       replaces both lists deterministically.
     """
+    locked_user = (
+        await session.execute(
+            select(User)
+            .where(User.id == user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if locked_user is None:
+        raise AppError(
+            code="UNAUTHORIZED",
+            message="Invalid or expired authentication token.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    before_safety_budget = (
+        locked_user.diet,
+        list(locked_user.allergens),
+        list(locked_user.unsupported_allergens),
+        locked_user.budget_inr,
+    )
+
     fields_set = payload.model_fields_set
 
     if "full_name" in fields_set and payload.full_name is not None:
-        user.full_name = payload.full_name
+        locked_user.full_name = payload.full_name
     if "diet" in fields_set and payload.diet is not None:
-        user.diet = payload.diet
+        locked_user.diet = payload.diet
     if "city" in fields_set and payload.city is not None:
-        user.city = payload.city
+        locked_user.city = payload.city
     if "budget_inr" in fields_set:
-        user.budget_inr = payload.budget_inr
+        locked_user.budget_inr = payload.budget_inr
     if "max_spice_level" in fields_set:
-        user.max_spice_level = payload.max_spice_level
+        locked_user.max_spice_level = payload.max_spice_level
 
     has_allergens = "allergens" in fields_set
     has_unsupported = "unsupported_allergens" in fields_set
@@ -80,24 +112,40 @@ async def update_user_profile(
     if has_allergens and has_unsupported:
         combined = [*(payload.allergens or []), *(payload.unsupported_allergens or [])]
         supported, unsupported = partition_allergens(combined)
-        user.allergens = supported
-        user.unsupported_allergens = unsupported
+        locked_user.allergens = supported
+        locked_user.unsupported_allergens = unsupported
     elif has_allergens:
         supported, incoming_unsupported = partition_allergens(payload.allergens or [])
-        user.allergens = supported
-        user.unsupported_allergens = sorted(
-            set(user.unsupported_allergens) | set(incoming_unsupported)
+        locked_user.allergens = supported
+        locked_user.unsupported_allergens = sorted(
+            set(locked_user.unsupported_allergens) | set(incoming_unsupported)
         )
     elif has_unsupported:
         incoming_supported, unsupported = partition_allergens(
             payload.unsupported_allergens or []
         )
-        user.unsupported_allergens = unsupported
-        user.allergens = sorted(set(user.allergens) | set(incoming_supported))
+        locked_user.unsupported_allergens = unsupported
+        locked_user.allergens = sorted(set(locked_user.allergens) | set(incoming_supported))
+
+    after_safety_budget = (
+        locked_user.diet,
+        list(locked_user.allergens),
+        list(locked_user.unsupported_allergens),
+        locked_user.budget_inr,
+    )
+    if after_safety_budget != before_safety_budget:
+        await session.execute(
+            update(OrderConfirmation)
+            .where(
+                OrderConfirmation.user_id == locked_user.id,
+                OrderConfirmation.status == "PENDING",
+            )
+            .values(status="INVALIDATED")
+        )
 
     await session.commit()
-    await session.refresh(user)
-    return user
+    await session.refresh(locked_user)
+    return locked_user
 
 
 async def list_user_addresses(

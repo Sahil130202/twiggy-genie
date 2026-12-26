@@ -1,13 +1,20 @@
-"""Provider-neutral LLM contract, typed responses, and secret redaction."""
+"""Provider-neutral LLM contract, typed responses, transient retry, and secret redaction."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 import copy
 from dataclasses import dataclass, field
+import random
 import re
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
+
+import httpx
 
 MessageRole = Literal["user", "assistant", "tool"]
+_T = TypeVar("_T")
+
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
@@ -45,6 +52,93 @@ def parse_optional_token_count(value: Any) -> int | None:
     if isinstance(value, int) and value >= 0:
         return value
     return None
+
+
+def is_transient_http_status(status_code: int | None) -> bool:
+    """Return True only for retryable provider HTTP status codes (429 and 5xx)."""
+    return status_code in TRANSIENT_HTTP_STATUS_CODES
+
+
+def parse_retry_after_seconds(raw_value: str | None) -> float | None:
+    """Parse numeric Retry-After header seconds, ignoring invalid/non-positive values."""
+    if not raw_value:
+        return None
+    try:
+        parsed = float(raw_value.strip())
+    except ValueError:
+        return None
+    if parsed <= 0:
+        return None
+    return parsed
+
+
+def compute_backoff_delay_seconds(
+    attempt: int,
+    *,
+    base_delay_seconds: float,
+    max_delay_seconds: float,
+    retry_after_seconds: float | None = None,
+) -> float:
+    """Compute bounded exponential backoff with full/half jitter (capped at max_delay)."""
+    if retry_after_seconds is not None and retry_after_seconds > 0:
+        return min(max_delay_seconds, retry_after_seconds)
+    if base_delay_seconds <= 0 or max_delay_seconds <= 0:
+        return 0.0
+    ceiling = min(max_delay_seconds, base_delay_seconds * (2**attempt))
+    return ceiling * random.uniform(0.5, 1.0)
+
+
+def is_transient_network_exception(exc: BaseException) -> bool:
+    """Return True for transient network transport errors (excluding full request timeouts)."""
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)):
+        return False
+    return isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.RemoteProtocolError,
+            httpx.PoolTimeout,
+            ConnectionError,
+            OSError,
+        ),
+    )
+
+
+async def run_with_transient_retry(
+    operation: Callable[[], Awaitable[_T]],
+    *,
+    max_retries: int,
+    base_delay_seconds: float,
+    max_delay_seconds: float,
+    classify_retryable: Callable[[BaseException], tuple[bool, float | None]],
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> _T:
+    """Execute a read-only LLM generation call with bounded jittered exponential backoff.
+
+    Never used for MCP mutations or order placement. Propagates CancelledError
+    and non-transient errors immediately without retrying.
+    """
+    attempt = 0
+    while True:
+        try:
+            return await operation()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            should_retry, retry_after = classify_retryable(exc)
+            if not should_retry or attempt >= max_retries:
+                raise
+            delay = compute_backoff_delay_seconds(
+                attempt,
+                base_delay_seconds=base_delay_seconds,
+                max_delay_seconds=max_delay_seconds,
+                retry_after_seconds=retry_after,
+            )
+            attempt += 1
+            if delay > 0:
+                await sleep_fn(delay)
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,3 +243,7 @@ class LLMProvider(ABC):
         timeout_seconds: float | None = None,
     ) -> LLMResponse:
         """Invoke the LLM for one step (returning text and/or native tool calls)."""
+
+    async def aclose(self) -> None:
+        """Release any owned underlying HTTP/SDK client resources cleanly."""
+        return None

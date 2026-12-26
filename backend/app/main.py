@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.routing import Route
 
+from app.agent.orchestrator import ConversationTurnLockManager
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
 from app.api.chat import router as chat_router
@@ -83,6 +84,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             max_requests=settings.order_preview_user_rate_limit_requests,
             window_seconds=settings.order_preview_user_rate_limit_window_seconds,
         )
+        app.state.conversation_locks = ConversationTurnLockManager()
+        app.state._cached_llm_provider = None
         logger.info(
             "Twiggy Genie backend starting",
             extra={"environment": settings.environment},
@@ -91,6 +94,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             async with mcp_session_manager.run():
                 yield
         finally:
+            cached_provider = getattr(app.state, "_cached_llm_provider", None)
+            if cached_provider is not None and hasattr(cached_provider, "aclose"):
+                try:
+                    await cached_provider.aclose()
+                except Exception:
+                    logger.exception("Error while closing cached LLM provider")
+            app.state._cached_llm_provider = None
             await engine.dispose()
             logger.info("Twiggy Genie backend shutdown complete")
 

@@ -1,6 +1,7 @@
 """OpenAI Chat Completions native tool-calling provider adapter."""
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 import json
 from typing import Any
 import uuid
@@ -16,8 +17,19 @@ from app.agent.providers.base import (
     ToolCall,
     ToolDeclaration,
     clone_tool_schema,
+    is_transient_http_status,
+    is_transient_network_exception,
     parse_optional_token_count,
+    parse_retry_after_seconds,
+    run_with_transient_retry,
 )
+
+
+class _RetryableOpenAIStatus(Exception):
+    def __init__(self, status_code: int, retry_after: float | None) -> None:
+        super().__init__(f"OpenAI returned HTTP {status_code}")
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class OpenAIProvider(LLMProvider):
@@ -29,14 +41,37 @@ class OpenAIProvider(LLMProvider):
         api_key: str,
         model: str = "gpt-4o-mini",
         timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.5,
+        retry_max_delay_seconds: float = 5.0,
         base_url: str = "https://api.openai.com/v1",
         http_client: httpx.AsyncClient | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._api_key = api_key.strip()
         self._model = model.strip() or "gpt-4o-mini"
         self._timeout_seconds = timeout_seconds
+        self._max_retries = max(0, max_retries)
+        self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
+        self._retry_max_delay_seconds = max(0.0, retry_max_delay_seconds)
         self._base_url = base_url.rstrip("/")
         self._http_client = http_client
+        self._owned_http_client: httpx.AsyncClient | None = None
+        self._sleep_fn = sleep_fn
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_http_client is None:
+            self._owned_http_client = httpx.AsyncClient(timeout=self._timeout_seconds)
+        return self._owned_http_client
+
+    async def aclose(self) -> None:
+        """Close the owned persistent HTTP client cleanly on shutdown (F-13)."""
+        if self._owned_http_client is not None:
+            client = self._owned_http_client
+            self._owned_http_client = None
+            await client.aclose()
 
     @property
     def provider_name(self) -> str:
@@ -135,18 +170,45 @@ class OpenAIProvider(LLMProvider):
             "Content-Type": "application/json",
         }
         url = f"{self._base_url}/chat/completions"
+        client = self._get_http_client()
+
+        def _classify(exc: BaseException) -> tuple[bool, float | None]:
+            if isinstance(exc, _RetryableOpenAIStatus):
+                return True, exc.retry_after
+            if is_transient_network_exception(exc):
+                return True, None
+            return False, None
+
+        async def _attempt() -> httpx.Response:
+            resp = await client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=effective_timeout,
+            )
+            if is_transient_http_status(resp.status_code):
+                raise _RetryableOpenAIStatus(
+                    resp.status_code,
+                    parse_retry_after_seconds(resp.headers.get("retry-after")),
+                )
+            return resp
 
         try:
-            if self._http_client is not None:
-                response = await self._http_client.post(
-                    url,
-                    headers=headers,
-                    json=body,
-                    timeout=effective_timeout,
-                )
-            else:
-                async with httpx.AsyncClient(timeout=effective_timeout) as client:
-                    response = await client.post(url, headers=headers, json=body)
+            response = await run_with_transient_retry(
+                _attempt,
+                max_retries=self._max_retries,
+                base_delay_seconds=self._retry_base_delay_seconds,
+                max_delay_seconds=self._retry_max_delay_seconds,
+                classify_retryable=_classify,
+                sleep_fn=self._sleep_fn,
+            )
+        except _RetryableOpenAIStatus as exc:
+            raise LLMProviderError(
+                provider=self.provider_name,
+                code="LLM_PROVIDER_ERROR",
+                message=f"OpenAI returned HTTP {exc.status_code}.",
+                secrets_to_redact=(self._api_key,),
+            ) from exc
         except httpx.TimeoutException as exc:
             raise LLMProviderError(
                 provider=self.provider_name,

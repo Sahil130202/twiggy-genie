@@ -67,6 +67,42 @@ REASON_BUDGET_EXCEEDED_ACK_REQUIRED = "BUDGET_EXCEEDED_ACK_REQUIRED"
 REASON_ORDER_NOT_CANCELLABLE = "ORDER_NOT_CANCELLABLE"
 
 
+CONFIRMATION_UNIQUE_CONSTRAINT_NAME = "uq_orders_confirmation_id"
+
+
+def _is_confirmation_unique_violation(exc: IntegrityError) -> bool:
+    """Return True ONLY when PostgreSQL rejected `orders.confirmation_id` uniqueness (F-01).
+
+    Prevents unrelated IntegrityErrors (check violations, foreign-key violations,
+    NOT NULL violations, or other unique constraints) from being masked as
+    `409 CONFIRMATION_ALREADY_USED`.
+    """
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        return False
+
+    cause = getattr(orig, "__cause__", None)
+    sqlstate = (
+        getattr(orig, "sqlstate", None)
+        or getattr(orig, "pgcode", None)
+        or getattr(cause, "sqlstate", None)
+        or getattr(cause, "pgcode", None)
+    )
+    if sqlstate != "23505":
+        return False
+
+    diag = getattr(orig, "diag", None) or getattr(cause, "diag", None)
+    constraint_name = (
+        getattr(orig, "constraint_name", None)
+        or getattr(cause, "constraint_name", None)
+        or getattr(diag, "constraint_name", None)
+    )
+    if constraint_name is not None:
+        return constraint_name == CONFIRMATION_UNIQUE_CONSTRAINT_NAME
+
+    return CONFIRMATION_UNIQUE_CONSTRAINT_NAME in str(orig)
+
+
 def compute_cart_snapshot_hash(
     *,
     user_id: uuid.UUID,
@@ -920,11 +956,13 @@ async def place_order(
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
-        raise AppError(
-            code=REASON_CONFIRMATION_ALREADY_USED,
-            message="Order confirmation has already been used.",
-            status_code=status.HTTP_409_CONFLICT,
-        ) from exc
+        if _is_confirmation_unique_violation(exc):
+            raise AppError(
+                code=REASON_CONFIRMATION_ALREADY_USED,
+                message="Order confirmation has already been used.",
+                status_code=status.HTTP_409_CONFLICT,
+            ) from exc
+        raise
     except Exception:
         await session.rollback()
         raise

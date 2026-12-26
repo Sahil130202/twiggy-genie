@@ -20,18 +20,27 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
             timeout_seconds=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            retry_base_delay_seconds=settings.llm_retry_base_delay_seconds,
+            retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,
         )
     if provider_name == "openai":
         return OpenAIProvider(
             api_key=settings.openai_api_key,
             model=settings.openai_model,
             timeout_seconds=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            retry_base_delay_seconds=settings.llm_retry_base_delay_seconds,
+            retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,
         )
     if provider_name == "anthropic":
         return AnthropicProvider(
             api_key=settings.anthropic_api_key,
             model=settings.anthropic_model,
             timeout_seconds=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+            retry_base_delay_seconds=settings.llm_retry_base_delay_seconds,
+            retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,
         )
     if provider_name == "mock":
         return MockLLMProvider()
