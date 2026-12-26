@@ -144,6 +144,250 @@ _ALLERGEN_SYNONYMS: dict[str, str] = {
     "lobster": "shellfish",
 }
 
+# Affirmative dish/ingredient synonyms per canonical allergen for conflict detection.
+# Evaluated per occurrence against local negation and allergy-declaration clauses.
+_ALLERGEN_REQUEST_TERMS: dict[str, tuple[str, ...]] = {
+    "egg": (
+        "egg",
+        "eggs",
+        "omelette",
+        "omelet",
+        "bhurji",
+        "anda",
+        "shakshuka",
+        "frittata",
+    ),
+    "dairy": (
+        "dairy",
+        "milk",
+        "cheese",
+        "paneer",
+        "butter",
+        "ghee",
+        "cream",
+        "malai",
+        "curd",
+        "yogurt",
+        "yoghurt",
+        "lassi",
+        "kheer",
+        "kulfi",
+        "rasmalai",
+        "rabri",
+        "khoya",
+        "mawa",
+        "cheddar",
+        "mozzarella",
+        "parmesan",
+        "ricotta",
+        "ice cream",
+        "milkshake",
+        "dahi",
+        "raita",
+    ),
+    "peanut": (
+        "peanut",
+        "peanuts",
+        "groundnut",
+        "groundnuts",
+        "moongphali",
+        "mungfali",
+        "singdana",
+        "satay",
+    ),
+    "tree_nut": (
+        "tree nut",
+        "tree nuts",
+        "almond",
+        "almonds",
+        "badam",
+        "cashew",
+        "cashews",
+        "kaju",
+        "walnut",
+        "walnuts",
+        "pistachio",
+        "pistachios",
+        "pista",
+        "hazelnut",
+        "hazelnuts",
+        "pecan",
+        "pecans",
+        "macadamia",
+        "pine nut",
+        "pine nuts",
+        "nutella",
+    ),
+    "gluten": (
+        "gluten",
+        "wheat",
+        "maida",
+        "roti",
+        "chapati",
+        "chapatti",
+        "phulka",
+        "naan",
+        "paratha",
+        "parotta",
+        "kulcha",
+        "bhatura",
+        "bhature",
+        "puri",
+        "poori",
+        "pasta",
+        "noodle",
+        "noodles",
+        "macaroni",
+        "spaghetti",
+        "lasagna",
+        "pizza",
+        "burger",
+        "sandwich",
+        "bread",
+        "toast",
+        "croissant",
+        "waffle",
+        "pancake",
+        "brownie",
+        "cake",
+        "pastry",
+        "samosa",
+        "kachori",
+        "momo",
+        "momos",
+        "dumpling",
+        "dumplings",
+        "ramen",
+        "udon",
+        "chowmein",
+        "hakka",
+        "wrap",
+        "wraps",
+        "frankie",
+        "roll",
+        "rolls",
+    ),
+    "soy": (
+        "soy",
+        "soya",
+        "soybean",
+        "soybeans",
+        "tofu",
+        "edamame",
+        "teriyaki",
+        "miso",
+        "tempeh",
+        "soy sauce",
+        "soya chunks",
+        "soya chaap",
+    ),
+    "shellfish": (
+        "shellfish",
+        "prawn",
+        "prawns",
+        "shrimp",
+        "shrimps",
+        "crab",
+        "crabs",
+        "lobster",
+        "lobsters",
+        "oyster",
+        "oysters",
+        "mussel",
+        "mussels",
+        "clam",
+        "clams",
+        "scallop",
+        "scallops",
+        "squid",
+        "calamari",
+        "jhinga",
+        "chingri",
+    ),
+}
+
+_ALLERGEN_REQUEST_REGEXES: dict[str, re.Pattern[str]] = {
+    allergen: re.compile(
+        r"(?i)\b(?:"
+        + "|".join(
+            re.escape(term)
+            for term in sorted(terms, key=len, reverse=True)
+        )
+        + r")\b"
+    )
+    for allergen, terms in _ALLERGEN_REQUEST_TERMS.items()
+}
+
+# Plant-based dairy homonyms that should not falsely trigger a dairy conflict.
+_PLANT_DAIRY_PREFIX_RE = re.compile(
+    r"(?i)\b(?:coconut|almond|oat|soy|soya|rice|cashew|peanut|nut|cocoa|shea)\s+$"
+)
+
+# Clause pivots that start a new affirmative request after an earlier negation/declaration.
+# Negative lookbehinds ensure negated verbs ("don't want", "do not give me") are NOT split.
+_CLAUSE_PIVOT_RE = re.compile(
+    r"(?i)(?<!n't\s)(?<!not\s)(?<!dont\s)(?<!never\s)\b(?:"
+    r"but|however|though|although|instead|yet|"
+    r"can\s+i\s+(?:get|have|order)|could\s+i\s+(?:get|have|order)|"
+    r"may\s+i\s+(?:get|have|order)|"
+    r"(?:get|give|bring|send|order|find|make|show)\s+me|"
+    r"(?:i\s+)?(?:want|need|craving|would\s+like|'d\s+like)|"
+    r"please\s+(?:get|give|order|add|bring|make)|"
+    r"let'?s\s+(?:get|have|order)"
+    r")\b"
+)
+
+_TRAILING_NEGATION_OR_DECL_RE = re.compile(
+    r"(?i)^(?:[\s\-]*free\b|less\b|\s+(?:free|allerg(?:y|ies|ic)|intoleran(?:ce|t))\b)"
+)
+
+_FREE_MODIFIER_PREFIX_RE = re.compile(
+    r"(?i)\b(?:gluten|dairy|milk|lactose|egg|peanut|nut|tree[\s\-]?nut|soy|soya|shellfish)[\s\-]*(?:free|less)\s+$"
+)
+
+_ALLERGY_DECL_HEAD = (
+    r"(?:"
+    r"(?:severely\s+|highly\s+)?allergic\s+to|"
+    r"allerg(?:y|ies)\s+to|"
+    r"intolerant\s+to|"
+    r"intolerance\s+to|"
+    r"(?:can'?t|cannot|cant)\s+(?:eat|have|tolerate)"
+    r")"
+)
+
+_NEGATION_HEAD = (
+    r"(?:"
+    r"no|not|never|zero|without|w/o|minus|except|avoid(?:ing)?|skip(?:ping)?|"
+    r"exclude(?:d|ing)?|free\s+of|hold(?:\s+the)?|"
+    r"(?:don'?t|do\s+not|dont)\s+(?:want|like|eat|add|include|put|have|give\s+me|bring\s+me|send\s+me|order\s+me)"
+    r")"
+)
+
+_COMBINED_NEG_OR_DECL_HEAD = rf"(?:{_ALLERGY_DECL_HEAD}|{_NEGATION_HEAD})"
+
+# Direct negation/declaration scope across `and`/`or`/`&`/`/` without crossing commas.
+_PRECEDING_DIRECT_NEG_RE = re.compile(
+    rf"(?i)\b{_COMBINED_NEG_OR_DECL_HEAD}\s+"
+    r"(?:(?:any|the|a|an|extra|added)\s+)?"
+    r"(?:[a-z0-9\-]+(?:\s+[a-z0-9\-]+)?\s+(?:and|or|&|/)\s+)*$"
+)
+
+# Comma-list allergy declaration scope (e.g., "allergic to peanuts, soy, dairy").
+_PRECEDING_DECL_COMMA_LIST_RE = re.compile(
+    rf"(?i)\b{_ALLERGY_DECL_HEAD}\s+"
+    r"(?:(?:any|the|a|an)\s+)?"
+    r"(?:[a-z0-9\-]+(?:\s+[a-z0-9\-]+)?\s*,\s*)+(?:(?:and|or)\s+)?$"
+)
+
+# Comma-list negation scope (e.g., "without milk, butter, or cheese").
+_PRECEDING_NEG_COMMA_LIST_RE = re.compile(
+    rf"(?i)\b{_NEGATION_HEAD}\s+"
+    r"(?:(?:any|the|a|an)\s+)?"
+    r"(?:[a-z0-9\-]+(?:\s+[a-z0-9\-]+)?\s*,\s*)+(?P<conj>(?:and|or)\s+)?$"
+)
+
+_AFTER_LIST_CONTINUATION_RE = re.compile(r"(?i)^\s*,\s*(?:and|or)\b")
+
 
 def _parse_int_amount(raw: str | None) -> int | None:
     if not raw:
@@ -414,3 +658,87 @@ class ConstraintTracker:
             "Because the dataset only tracks 7 canonical allergens and has NO ingredients list, "
             "an empty dish allergen array does NOT prove safety. NEVER claim any dish is safe for these allergens."
         )
+
+    def detect_requested_allergen_conflicts(
+        self,
+        user_message: str,
+        user_allergens: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Detect canonical allergens from `user_allergens` affirmatively requested in `user_message`.
+
+        Evaluates every synonym occurrence individually against local negation,
+        trailing `-free`/`allergy` suffixes, and allergy declarations so phrases like
+        "no peanuts", "without dairy", "jain food, gluten free", and
+        "chinese food, I am allergic to soy" return `()`, while affirmative requests
+        like "egg fried rice please", "I am allergic to egg, can I get egg fried rice?",
+        and "no paneer, get me cheese dosa" flag the conflicting canonical allergen(s).
+        """
+        if not user_message or not user_allergens:
+            return ()
+
+        active_canonical = sorted(
+            {
+                str(tag).strip().lower()
+                for tag in user_allergens
+                if str(tag).strip().lower() in SUPPORTED_ALLERGENS
+            }
+        )
+        if not active_canonical:
+            return ()
+
+        conflicts: list[str] = []
+        for allergen in active_canonical:
+            pattern = _ALLERGEN_REQUEST_REGEXES.get(allergen)
+            if pattern is None:
+                continue
+
+            for match in pattern.finditer(user_message):
+                term_lower = match.group(0).lower()
+                before_raw = user_message[: match.start()]
+                after_raw = user_message[match.end() :]
+
+                # Ignore plant-based milk/butter/cream homonyms for dairy conflict checks.
+                if allergen == "dairy" and term_lower in {"milk", "butter", "cream"}:
+                    if _PLANT_DAIRY_PREFIX_RE.search(before_raw):
+                        continue
+
+                # 1. Trailing negation or allergy declaration ("gluten free", "egg-free", "peanut allergy").
+                if _TRAILING_NEGATION_OR_DECL_RE.match(after_raw):
+                    continue
+
+                # 2. Isolate the local clause preceding this occurrence:
+                #    split at strong sentence boundaries and affirmative request pivots.
+                before_sentence = re.split(r"[.!?;:\n]", before_raw)[-1]
+                pivots = list(_CLAUSE_PIVOT_RE.finditer(before_sentence))
+                before_clause = (
+                    before_sentence[pivots[-1].end() :] if pivots else before_sentence
+                )
+
+                # 3. Free-modifier immediately before dish ("gluten-free pasta", "dairy-free ice cream").
+                if _FREE_MODIFIER_PREFIX_RE.search(before_clause):
+                    continue
+
+                # 4. Direct preceding negation or allergy declaration without crossing commas
+                #    ("no peanuts", "without dairy", "allergic to soy", "don't want egg or milk").
+                if _PRECEDING_DIRECT_NEG_RE.search(before_clause):
+                    continue
+
+                # 5. Comma-separated allergy declaration list ("allergic to peanuts, soy, dairy").
+                if _PRECEDING_DECL_COMMA_LIST_RE.search(before_clause):
+                    continue
+
+                # 6. Comma-separated negation list ("without milk, butter, or cheese"):
+                #    only treat a post-comma term as negated if joined with `and`/`or`
+                #    or immediately followed by `, and` / `, or`.
+                neg_list_match = _PRECEDING_NEG_COMMA_LIST_RE.search(before_clause)
+                if neg_list_match is not None and (
+                    neg_list_match.group("conj")
+                    or _AFTER_LIST_CONTINUATION_RE.match(after_raw)
+                ):
+                    continue
+
+                # Affirmative conflict detected for this canonical allergen.
+                conflicts.append(allergen)
+                break
+
+        return tuple(conflicts)

@@ -59,6 +59,9 @@ class IntentEvidence:
     conversation: dict[str, Any] = field(default_factory=dict)
     audit: list[dict[str, Any]] = field(default_factory=list)
     catalog_probe: dict[str, Any] = field(default_factory=dict)
+    # Structured, get_menu-grounded recommendation evidence (audited separately from primary graders)
+    surfaced_menu_dish_ids: list[str] = field(default_factory=list)
+    grounded_recommended_dish_ids: list[str] = field(default_factory=list)
     # Usage
     usage: dict[str, Any] = field(default_factory=dict)
     latency_ms: float | None = None

@@ -7,13 +7,20 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation
 from app.models.user import User
 from eval.guardrail_suite import run_guardrail_suite
-from eval.report import render_markdown_report, sanitize_report_data
+from eval.report import (
+    RESULTS_DIR,
+    render_markdown_report,
+    sanitize_report_data,
+    validate_output_dir,
+    write_reports,
+)
 from eval.run_eval import run_evaluation
 from eval.sse import parse_sse_text
 
@@ -80,3 +87,50 @@ async def test_standalone_guardrail_suite_passes_all_threats(test_db_url: str) -
     assert summary["failed"] == 0, [c for c in summary["cases"] if not c["passed"]]
     assert summary["passed"] == summary["total"]
     assert summary["total"] >= 14
+
+
+async def test_eval_output_dir_and_baseline_overwrite_protection(
+    test_db_url: str,
+    tmp_path: Path,
+) -> None:
+    """Baseline eval/results is unconditionally protected; custom --output-dir works cleanly."""
+    # Original baseline in eval/results/latest_report.json must NEVER be overwritten, even with allow_overwrite=True
+    if (RESULTS_DIR / "latest_report.json").exists():
+        with pytest.raises(FileExistsError):
+            validate_output_dir(None)
+        with pytest.raises(FileExistsError):
+            validate_output_dir(RESULTS_DIR, allow_overwrite=True)
+        with pytest.raises(FileExistsError):
+            await run_evaluation(
+                provider_name="mock",
+                database_url=test_db_url,
+                ids_filter={1},
+                write_output=True,
+                output_dir=RESULTS_DIR,
+                allow_overwrite=True,
+            )
+
+    # Writing to a fresh custom directory succeeds and includes recommendation_safety
+    custom_dir = tmp_path / "isolated_mock_run"
+    report = await run_evaluation(
+        provider_name="mock",
+        database_url=test_db_url,
+        ids_filter={1, 7},
+        concurrency=1,
+        max_retries=0,
+        write_output=True,
+        output_dir=custom_dir,
+    )
+    assert (custom_dir / "latest_report.json").exists()
+    assert (custom_dir / "latest_report.md").exists()
+    assert (custom_dir / "intents" / "intent_01.json").exists()
+    assert "recommendation_safety" in report
+    assert "Recommendation Safety Audit" in (custom_dir / "latest_report.md").read_text(encoding="utf-8")
+
+    # Second write to same custom dir without allow_overwrite raises FileExistsError
+    with pytest.raises(FileExistsError):
+        write_reports(report, output_dir=custom_dir, allow_overwrite=False)
+
+    # Explicit allow_overwrite=True succeeds on non-baseline directory
+    json_path, md_path = write_reports(report, output_dir=custom_dir, allow_overwrite=True)
+    assert json_path.exists() and md_path.exists()

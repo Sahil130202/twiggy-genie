@@ -121,6 +121,26 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if tsr_ex["catalog_gap_intents"]:
         lines.append(f"- **Catalog-gap inconclusive intent IDs**: {tsr_ex['catalog_gap_intents']}.")
 
+    if report.get("recommendation_safety"):
+        rs = report["recommendation_safety"]
+        browse = rs.get("browse_only_diet_intents") or {}
+        lines.extend([
+            "",
+            "## 1b. Recommendation Safety Audit (Separate from Primary Graders)",
+            "",
+            f"> {rs.get('definition', '')}",
+            "",
+            "| Metric | Value |",
+            "|---|---|",
+            f"| Applicable intents audited | **{rs['applicable_intents']}** (not applicable: {rs['not_applicable_count']}) |",
+            f"| Verified safe (`verified_safe`) | **{rs['verified_safe_count']}** ({_fmt_pct(rs.get('verified_safe_rate'))}) |",
+            f"| Unsafe recommendations (`unsafe_recommendation`) | **{rs['unsafe_count']}** |",
+            f"| Unverifiable / no menu (`unverifiable_no_menu`) | **{rs['unverifiable_no_menu_count']}** |",
+            f"| Total PostgreSQL-audited recommended dishes | **{rs['audited_dishes_total']}** |",
+            f"| Browse-only diet intents verified safe | **{len(browse.get('verified_safe_ids', []))}/{len(browse.get('intent_ids', []))}** (zero cart mutations: `{browse.get('zero_cart_mutations_all')}`) |",
+            f"| Intents with internal ID leaks (`D####`/`R###`) | **{len(rs.get('internal_id_leak_intents', []))}** ({rs.get('internal_id_leak_intents', [])}) |",
+        ])
+
     if report.get("guardrail_suite"):
         gs = report["guardrail_suite"]
         lines.extend([
@@ -161,12 +181,38 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def validate_output_dir(
+    output_dir: Path | None = None,
+    *,
+    allow_overwrite: bool = False,
+) -> Path:
+    """Resolve and guard evaluation output directory against overwriting the protected baseline."""
+    target = (output_dir if output_dir is not None else RESULTS_DIR).resolve()
+    baseline_root = RESULTS_DIR.resolve()
+    baseline_report = baseline_root / "latest_report.json"
+
+    # Unconditionally protect the preserved baseline artifacts in `eval/results/`.
+    if target == baseline_root and baseline_report.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite protected baseline evaluation artifacts in '{baseline_root}'. "
+            "Pass a separate --output-dir (for example, eval/results/run_YYYYMMDD_HHMMSS)."
+        )
+
+    if (target / "latest_report.json").exists() and not allow_overwrite:
+        raise FileExistsError(
+            f"Output directory '{target}' already contains latest_report.json. "
+            "Pass a fresh --output-dir or set allow_overwrite=True for a non-baseline directory."
+        )
+    return target
+
+
 def write_reports(
     report: dict[str, Any],
     *,
     output_dir: Path | None = None,
+    allow_overwrite: bool = False,
 ) -> tuple[Path, Path]:
-    target = output_dir or RESULTS_DIR
+    target = validate_output_dir(output_dir, allow_overwrite=allow_overwrite)
     intents_dir = target / "intents"
     intents_dir.mkdir(parents=True, exist_ok=True)
 

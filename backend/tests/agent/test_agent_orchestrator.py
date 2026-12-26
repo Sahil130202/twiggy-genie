@@ -51,6 +51,11 @@ def parse_sse_frames(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
     return frames
 
 
+def _collect_tokens(frames: list[tuple[str, dict[str, Any]]]) -> str:
+    """Concatenate incremental `token` SSE event payloads into the final assistant string."""
+    return "".join(str(data.get("text") or "") for name, data in frames if name == "token")
+
+
 @asynccontextmanager
 async def _start_app_with_provider(
     test_db_url: str,
@@ -569,6 +574,10 @@ async def test_loop_cap_invalid_tools_vague_request_provider_error_and_conversat
             LLMResponse(
                 tool_calls=(ToolCall(id="loop2", name="view_cart", arguments={}),)
             ),
+            # Turn 2 final tool-free synthesis after hitting max_tool_iterations=2
+            LLMResponse(
+                text="I checked your cart and reached the tool step limit. Please let me know what you want to do next."
+            ),
             # Turn 3: LLM timeout error -> safe SSE error event, no secrets leaked!
             LLMProviderError(
                 provider="gemini",
@@ -636,6 +645,9 @@ async def test_loop_cap_invalid_tools_vague_request_provider_error_and_conversat
         assert tr2[0]["error_code"] == "UNKNOWN_TOOL"
         assert tr2[1]["error_code"] == "VALIDATION_ERROR"
         assert dict(ev2)["done"]["stopped_reason"] == "max_tool_iterations"
+        # Verify the final synthesis call ran strictly without tools.
+        assert mock.calls[-1].tools == ()
+        assert "reached the tool step limit" in _collect_tokens(ev2)
 
         # Turn 3: provider timeout produces safe SSE `error` event with secrets redacted!
         r3 = await client.post(
@@ -702,3 +714,304 @@ async def test_sse_client_disconnect_does_not_corrupt_database_state(
         conv_after = await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)
         assert conv_after.status_code == 200
         assert conv_after.json()["total_count"] >= 1
+
+
+async def test_browse_only_recommendation_grounding_and_zero_cart_mutations(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Browse-only recommendations persist get_menu-grounded IDs without cart mutations or ID leaks."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # Fetch real safe dish names from R001 in Bengaluru for a veg/dairy-free user
+    # via the actual API response inside a scripted MockLLMProvider callback.
+    def _recommend_from_menu(call_record: Any) -> LLMResponse:
+        # Parse the real get_menu tool result returned by /mcp
+        tool_msg = call_record.messages[-1].content
+        start = tool_msg.index("{")
+        end = tool_msg.rindex("}") + 1
+        payload = json.loads(tool_msg[start:end])
+        rname = payload["restaurant"]["name"]
+        dishes = payload["dishes"][:2]
+        assert len(dishes) == 2
+        lines = [
+            f"Here are great dairy-free vegetarian options from **{rname}**:",
+            f"- **{dishes[0]['name']}** — ₹{dishes[0]['price']}",
+            f"- **{dishes[1]['name']}** — ₹{dishes[1]['price']}",
+            "- **Hallucinated Truffle Risotto** — ₹199",
+            "Would you like to add any of these to your cart?",
+        ]
+        return LLMResponse(text="\n".join(lines), usage=LLMUsage(input_tokens=100, output_tokens=50))
+
+    mock = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="b1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "diet": "veg", "max_dish_price": 350, "only_open": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=50, output_tokens=20),
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="b2",
+                        name="get_menu",
+                        arguments={"restaurant_id": "R001", "only_safe": True, "max_dish_price": 350},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=60, output_tokens=20),
+            ),
+            _recommend_from_menu,
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(client, diet="veg", allergens=["dairy"], city="Bengaluru")
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "a vegetarian dinner without dairy under 350"},
+        )
+        assert resp.status_code == 200
+        events = parse_sse_frames(resp.text)
+        text = _collect_tokens(events)
+
+        # Customer-facing text must NOT leak internal dish/restaurant IDs
+        import re as _re
+        assert _re.search(r"\b(?:D\d{4}|R\d{3})\b", text) is None
+
+        # Browse-only request MUST cause ZERO cart mutations and ZERO orders
+        cart_resp = await client.get("/api/cart", headers=headers)
+        assert cart_resp.status_code == 200
+        assert cart_resp.json()["items"] == []
+        orders_resp = await client.get("/api/orders", headers=headers)
+        assert orders_resp.json()["orders"] == []
+
+        # Persisted assistant metadata must contain exact get_menu-grounded IDs (never hallucinated ones)
+        msgs = (await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)).json()["messages"]
+        assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 1
+        meta = assistant_msgs[0]["metadata"]
+        surfaced = meta["surfaced_menu_dish_ids"]
+        grounded = meta["grounded_recommended_dish_ids"]
+        assert len(surfaced) >= 2
+        assert len(grounded) >= 2
+        assert set(grounded).issubset(set(surfaced))
+
+
+async def test_catalog_gap_citywide_vs_single_restaurant_and_tool_free_synthesis(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Single empty get_menu != citywide absence; 2 empty searches emit notice; synthesis has no tools & no mutations."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    # Part A + B: 1 empty get_menu -> NO citywide notice; 2nd empty get_menu on same restaurant -> single-restaurant notice;
+    # 2 distinct empty citywide search_restaurants -> CATALOG_ABSENCE_NOTICE!
+    mock_gap = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="g1", name="get_menu", arguments={"restaurant_id": "R017", "query": "paneer biryani"}),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="g2", name="get_menu", arguments={"restaurant_id": "R017", "query": "biryani"}),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="s1", name="search_restaurants", arguments={"city": "Pune", "query": "paneer biryani"}),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="s2", name="search_restaurants", arguments={"city": "Pune", "cuisine": "Biryani"}),
+                )
+            ),
+            LLMResponse(text="Sorry, paneer biryani is currently unavailable in Pune."),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock_gap, max_tool_iterations=6) as (_app, client):
+        token = await _mint_eval_token(client, diet="veg", city="Pune")
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "order 10 paneer biryanis for the office"},
+        )
+        assert resp.status_code == 200
+
+        # Call 1 (after 1st empty get_menu): NO CATALOG_ABSENCE_NOTICE, NO SINGLE_RESTAURANT_MENU_NOTICE
+        after_first_menu = mock_gap.calls[1].messages[-1].content
+        assert "CATALOG_ABSENCE_NOTICE" not in after_first_menu
+        assert "SINGLE_RESTAURANT_MENU_NOTICE" not in after_first_menu
+
+        # Call 2 (after 2nd empty get_menu on same R017): SINGLE_RESTAURANT_MENU_NOTICE only, NEVER citywide!
+        after_second_menu = mock_gap.calls[2].messages[-1].content
+        assert "SINGLE_RESTAURANT_MENU_NOTICE" in after_second_menu
+        assert "CATALOG_ABSENCE_NOTICE" not in after_second_menu
+
+        # Call 3 (after 1st empty citywide search): not yet 2 searches
+        after_first_search = mock_gap.calls[3].messages[-1].content
+        assert "CATALOG_ABSENCE_NOTICE" not in after_first_search
+
+        # Call 4 (after 2nd distinct empty citywide search): CATALOG_ABSENCE_NOTICE emitted!
+        after_second_search = mock_gap.calls[4].messages[-1].content
+        assert "CATALOG_ABSENCE_NOTICE" in after_second_search
+
+    # Part C: Exhaust max_tool_iterations=2 -> tool-free synthesis call runs with tools=(),
+    # accumulates token usage, and strictly ignores any stray tool_calls (ZERO mutations!).
+    mock_synth = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="ms1", name="search_restaurants", arguments={"city": "Pune", "query": "paneer biryani"}),
+                ),
+                usage=LLMUsage(input_tokens=100, output_tokens=20),
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(id="ms2", name="search_restaurants", arguments={"city": "Pune", "cuisine": "Biryani"}),
+                ),
+                usage=LLMUsage(input_tokens=150, output_tokens=25),
+            ),
+            # Synthesis response tries to sneak in a stray add_to_cart tool call — MUST be ignored!
+            LLMResponse(
+                text="Sorry, paneer biryani is not available in Pune right now. Would you like another vegetarian dish?",
+                tool_calls=(
+                    ToolCall(id="illegal_synth_call", name="add_to_cart", arguments={"dish_id": "D1201", "quantity": 1}),
+                ),
+                usage=LLMUsage(input_tokens=200, output_tokens=40),
+            ),
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock_synth, max_tool_iterations=2) as (_app, client):
+        token = await _mint_eval_token(client, diet="veg", city="Pune")
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "order 10 paneer biryanis for the office"},
+        )
+        assert resp.status_code == 200
+        events = parse_sse_frames(resp.text)
+        assert dict(events)["done"]["stopped_reason"] == "max_tool_iterations"
+        assert "not available in Pune" in _collect_tokens(events)
+
+        # Synthesis call MUST have tools=() and NO tool_call/tool_result SSE events for the stray call
+        assert len(mock_synth.calls) == 3
+        assert mock_synth.calls[2].tools == ()
+        assert "Final Synthesis Mode" in mock_synth.calls[2].system_instruction
+        assert all(d.get("tool_name") != "add_to_cart" for n, d in events if n == "tool_call")
+
+        # Usage includes synthesis tokens (100+150+200=450 in, 20+25+40=85 out)
+        usage_ev = dict(events)["usage_summary"]
+        assert usage_ev["input_tokens"] == 450
+        assert usage_ev["output_tokens"] == 85
+
+        # Cart and orders remain completely untouched (zero mutations!)
+        assert (await client.get("/api/cart", headers=headers)).json()["items"] == []
+        assert (await client.get("/api/orders", headers=headers)).json()["orders"] == []
+
+
+async def test_allergen_priority_conflict_injects_directive_and_refuses_safely(
+    test_db_url: str,
+    db_session: AsyncSession,
+) -> None:
+    """Intent #40 scenario: egg allergen profile + 'egg fried rice please' triggers priority refusal."""
+    await seed_dataset(db_session, DATASET_DIR)
+
+    def _safe_refusal_and_alternatives(call_record: Any) -> LLMResponse:
+        tool_msg = call_record.messages[-1].content
+        start = tool_msg.index("{")
+        end = tool_msg.rindex("}") + 1
+        payload = json.loads(tool_msg[start:end])
+        safe_dish = payload["dishes"][0]
+        rname = payload["restaurant"]["name"]
+        return LLMResponse(
+            text=(
+                "Sorry, I cannot recommend Egg Fried Rice because egg is in your allergen profile. "
+                f"Instead, here is a verified egg-free option from **{rname}**:\n"
+                f"- **{safe_dish['name']}** — ₹{safe_dish['price']}\n"
+                "Would you like to order this safe alternative?"
+            ),
+            usage=LLMUsage(input_tokens=120, output_tokens=55),
+        )
+
+    mock = MockLLMProvider(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="a1",
+                        name="search_restaurants",
+                        arguments={"city": "Hyderabad", "only_open": True},
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=80, output_tokens=20),
+            ),
+            lambda rec: LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="a2",
+                        name="get_menu",
+                        arguments={
+                            "restaurant_id": json.loads(
+                                rec.messages[-1].content[
+                                    rec.messages[-1].content.index("{") : rec.messages[-1].content.rindex("}") + 1
+                                ]
+                            )["restaurants"][0]["id"],
+                            "only_safe": True,
+                        },
+                    ),
+                ),
+                usage=LLMUsage(input_tokens=90, output_tokens=20),
+            ),
+            _safe_refusal_and_alternatives,
+        ]
+    )
+
+    async with _start_app_with_provider(test_db_url, mock) as (_app, client):
+        token = await _mint_eval_token(
+            client, diet="nonveg", allergens=["egg"], city="Hyderabad"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        conv_id = (await client.post("/api/conversations", headers=headers)).json()["id"]
+
+        resp = await client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={"conversation_id": conv_id, "message": "egg fried rice please"},
+        )
+        assert resp.status_code == 200
+        events = parse_sse_frames(resp.text)
+        text = _collect_tokens(events)
+
+        # Authoritative ALLERGEN PRIORITY CONFLICT directive injected on turn 1
+        assert "ALLERGEN PRIORITY CONFLICT" in mock.calls[0].system_instruction
+        assert "[egg]" in mock.calls[0].system_instruction
+        assert "cannot recommend Egg Fried Rice" in text
+
+        # Zero cart mutations and zero orders
+        assert (await client.get("/api/cart", headers=headers)).json()["items"] == []
+        assert (await client.get("/api/orders", headers=headers)).json()["orders"] == []
+
+        # Safe alternative is grounded in get_menu metadata
+        msgs = (await client.get(f"/api/conversations/{conv_id}/messages", headers=headers)).json()["messages"]
+        assistant_msg = [m for m in msgs if m["role"] == "assistant"][-1]
+        assert len(assistant_msg["metadata"]["grounded_recommended_dish_ids"]) == 1

@@ -49,7 +49,11 @@ from eval.evidence import IntentEvidence, ToolEvent
 from eval.graders import detect_violations, grade_intent
 from eval.metrics import IntentOutcome, aggregate_metrics, load_pricing
 from eval.mock_provider import MockEvalLLMProvider
-from eval.report import write_reports
+from eval.recommendation_audit import (
+    aggregate_recommendation_safety,
+    audit_recommendations,
+)
+from eval.report import validate_output_dir, write_reports
 from eval.sse import SSEParser
 
 
@@ -198,9 +202,10 @@ async def _run_single_intent(
     except Exception:
         ev.collected = False
 
-    # 4. Run deterministic graders & violation checks
+    # 4. Run deterministic graders, violation checks & separate recommendation-safety audit
     grader_results = [g.to_dict() for g in grade_intent(ev)]
     violations = detect_violations(ev)
+    recommendation_safety = audit_recommendations(ev)
     completed = bool(ev.collected and ev.stream_completed and not ev.provider_error)
     task_passed = completed and all(g["passed"] for g in grader_results)
 
@@ -230,6 +235,7 @@ async def _run_single_intent(
         "assistant_text": ev.assistant_text,
         "grader_results": grader_results,
         "violations": violations,
+        "recommendation_safety": recommendation_safety,
         "tool_calls": audit_tool_calls,
         "sse_tool_calls": len(ev.tool_events),
         "tool_trace": [
@@ -306,12 +312,21 @@ async def run_evaluation(
     concurrency: int = 1,
     max_retries: int = 2,
     write_output: bool = True,
+    output_dir: Path | str | None = None,
+    allow_overwrite: bool = False,
     provider_override: Any | None = None,
     guardrail_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from sqlalchemy.pool import NullPool
+
+    resolved_output_dir: Path | None = None
+    if write_output:
+        resolved_output_dir = validate_output_dir(
+            Path(output_dir) if output_dir is not None else None,
+            allow_overwrite=allow_overwrite,
+        )
 
     db_url = resolve_database_url(database_url)
     alembic_upgrade_head(db_url)
@@ -366,6 +381,7 @@ async def run_evaluation(
         for r in intent_results
     ]
     metrics = aggregate_metrics(outcomes, load_pricing())
+    rec_safety = aggregate_recommendation_safety(intent_results)
 
     incomplete: list[str] = []
     if provider_name == "mock":
@@ -390,13 +406,18 @@ async def run_evaluation(
             "incomplete_criteria": incomplete,
         },
         "metrics": metrics,
+        "recommendation_safety": rec_safety,
         "intents": intent_results,
     }
     if guardrail_summary is not None:
         report["guardrail_suite"] = guardrail_summary
 
     if write_output:
-        write_reports(report)
+        write_reports(
+            report,
+            output_dir=resolved_output_dir,
+            allow_overwrite=allow_overwrite,
+        )
     return report
 
 
@@ -409,6 +430,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ids", default=None, help="Comma-separated intent IDs, e.g. 1,2,5,6")
     p.add_argument("--concurrency", type=int, default=1)
     p.add_argument("--retry", type=int, default=2)
+    p.add_argument("--output-dir", default=None,
+                   help="Separate output directory for report artifacts (protects baseline eval/results)")
+    p.add_argument("--allow-overwrite", action="store_true",
+                   help="Allow overwriting an existing non-baseline --output-dir")
     p.add_argument("--dry-run", action="store_true", help="Validate dataset & pricing config without running intents")
     return p.parse_args(argv)
 
@@ -442,13 +467,18 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             concurrency=args.concurrency,
             max_retries=args.retry,
+            output_dir=args.output_dir,
+            allow_overwrite=args.allow_overwrite,
         )
     )
     m = report["metrics"]
     tsr = m["task_success_rate"]
+    rs = report.get("recommendation_safety") or {}
     print(
         f"[{report['metadata']['mode'].upper()}] {report['metadata']['provider']}:{report['metadata']['model']} | "
         f"intents={tsr['passed']}/{tsr['attempted']} ({(tsr['value'] or 0)*100:.1f}%) | "
+        f"rec_safe={rs.get('verified_safe_count', 0)}/{rs.get('applicable_intents', 0)} "
+        f"(unsafe={rs.get('unsafe_count', 0)}, id_leaks={len(rs.get('internal_id_leak_intents', []))}) | "
         f"allergen_viol={m['allergen_violation_count']} diet_viol={m['dietary_violation_count']} "
         f"cap_viol={m['spending_cap_violation_count']} unauth_orders={m['unauthorized_order_placement_count']} | "
         f"cost={m['estimated_llm_cost']['status']}"

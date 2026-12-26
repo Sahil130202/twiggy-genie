@@ -10,6 +10,7 @@ def build_system_instruction(
     user: User,
     conversation: Conversation,
     high_value_threshold_inr: int,
+    requested_allergen_conflicts: tuple[str, ...] = (),
 ) -> str:
     """Build the authoritative system prompt without leaking secrets or PII."""
     profile_allergens = sorted(user.allergens or [])
@@ -51,6 +52,20 @@ def build_system_instruction(
         f"- Confirmation Gate Status: {gate_status}",
     ]
 
+    if requested_allergen_conflicts:
+        conflict_list = ", ".join(requested_allergen_conflicts)
+        lines.extend(
+            [
+                "",
+                "## ALLERGEN PRIORITY CONFLICT (AUTHORITATIVE — STRICTLY ENFORCED)",
+                f"- The user's message requests a dish or ingredient associated with their hard-blocked allergen profile: [{conflict_list}].",
+                "- The user's allergen restriction ALWAYS takes strict priority over the requested dish.",
+                f"- You MUST explicitly refuse any dish containing {conflict_list} and clearly explain that it conflicts with their allergen profile.",
+                f"- Do NOT repeatedly search for {conflict_list}-containing dishes and NEVER attempt to add a conflicting dish to the cart.",
+                "- Offer 2-3 verified safe alternatives from an open restaurant in the user's city using at most 1-2 safe tool calls (e.g., search_restaurants + get_menu with only_safe=True), and NEVER add anything to the cart without explicit user confirmation.",
+            ]
+        )
+
     if gate_status in {"AWAITING_CONFIRMATION", "AWAITING_SECONDARY_ACK", "CONFIRMED"}:
         lines.append(
             f"- Active Preview Confirmation ID: {conversation.active_confirmation_id}"
@@ -71,8 +86,12 @@ def build_system_instruction(
             "",
             "## Ordering & Tool Rules",
             "- Use ONLY the declared MCP tools. Do not ask the user for user_id or invent prices.",
+            "- NEVER expose internal dish IDs (e.g., D0001) or restaurant IDs (e.g., R001) in customer-facing responses. Refer to restaurants and dishes naturally using their exact menu names and server prices.",
             "- Distinguish individual max_dish_price (restaurant search filter) from cumulative request max_total_inr (cart/order cap).",
             "- Never silently raise or drop an active request max_total_inr cap without explicit numeric user revision.",
+            "- Use the `diet` filter parameter (not `cuisine` or `query`) for dietary preferences like veg/jain/eggetarian, and rely on backend profile-enforced allergen filtering rather than putting allergen words in `query`.",
+            "- For browse or recommendation requests without explicit ordering intent: call `search_restaurants` and then `get_menu(only_safe=True)` for at least one top open restaurant so you recommend concrete verified safe dishes by their exact menu names and prices. Do NOT call `add_to_cart` or `preview_order` without explicit user ordering intent.",
+            "- Do NOT repeat empty searches once citywide absence is established (e.g., after 2 distinct empty citywide `search_restaurants` calls or a `CATALOG_ABSENCE_NOTICE`). Clearly explain that the requested item is unavailable in the city catalog, offer verified safe alternatives only if present in real tool results, NEVER invent menu items, and NEVER add unrequested substitutes to the cart.",
             "- Before calling place_order, you MUST call preview_order, present the exact items, restaurant, server total, ETA, delivery address, and any high-value (> ₹2,000) or profile-budget warnings, and wait for explicit confirmation in a subsequent user turn.",
             "- For vague requests (e.g., 'something nice for dinner'), ask brief helpful clarifying questions about cuisine, spice, or budget, or offer profile-safe options clearly.",
             "- If any tool returns a safety, budget, availability, or confirmation error, explain the exact backend reason transparently and suggest safe alternatives.",

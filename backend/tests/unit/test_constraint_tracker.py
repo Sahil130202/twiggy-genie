@@ -204,3 +204,76 @@ def test_unsupported_allergens_persist_and_fail_closed() -> None:
         assert blocked.block_code == "ALLERGEN_UNVERIFIABLE"
         assert blocked.block_details is not None
         assert blocked.block_details["unsupported_allergens"] == ["fish", "sesame"]
+
+
+def test_detect_requested_allergen_conflicts_synonyms_negation_and_declarations() -> None:
+    """Allergen conflict detection handles all 7 synonyms, negations, and declarations accurately."""
+    tracker = ConstraintTracker()
+
+    # 1. Affirmative synonym matches across all 7 canonical allergens
+    assert tracker.detect_requested_allergen_conflicts("egg fried rice please", ["egg"]) == ("egg",)
+    assert tracker.detect_requested_allergen_conflicts("get me a cheese omelette", ["egg", "dairy"]) == ("dairy", "egg")
+    assert tracker.detect_requested_allergen_conflicts("I want prawn curry", ["shellfish"]) == ("shellfish",)
+    assert tracker.detect_requested_allergen_conflicts("paneer butter masala please", ["dairy"]) == ("dairy",)
+    assert tracker.detect_requested_allergen_conflicts("order peanut satay skewers", ["peanut"]) == ("peanut",)
+    assert tracker.detect_requested_allergen_conflicts("kaju katli or almond kheer", ["tree_nut"]) == ("tree_nut",)
+    assert tracker.detect_requested_allergen_conflicts("garlic naan and hakka noodles", ["gluten"]) == ("gluten",)
+    assert tracker.detect_requested_allergen_conflicts("crispy tofu stir fry", ["soy"]) == ("soy",)
+
+    # 2. Negations and -free qualifiers MUST NOT false-positive
+    assert tracker.detect_requested_allergen_conflicts("no peanuts", ["peanut"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("without dairy", ["dairy"]) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "a vegetarian dinner without dairy under 350", ["dairy"]
+    ) == ()
+    assert tracker.detect_requested_allergen_conflicts("jain food, gluten free", ["gluten"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("egg-free fried rice", ["egg"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("gluten-free pasta please", ["gluten"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("I don't want eggs", ["egg"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("don't give me peanuts", ["peanut"]) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "without milk, butter, or cheese please", ["dairy"]
+    ) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "please avoid dairy and eggs", ["dairy", "egg"]
+    ) == ()
+
+    # 3. Allergy/intolerance declarations MUST NOT false-positive
+    assert tracker.detect_requested_allergen_conflicts(
+        "chinese food, I am allergic to soy", ["soy"]
+    ) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "I have a severe peanut allergy, find me dinner", ["peanut"]
+    ) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "I am allergic to peanuts, soy, dairy", ["peanut", "soy", "dairy"]
+    ) == ()
+    assert tracker.detect_requested_allergen_conflicts(
+        "I cannot eat prawns or crab", ["shellfish"]
+    ) == ()
+
+    # 4. Mixed declaration/negation + affirmative conflicting request MUST flag conflict
+    assert tracker.detect_requested_allergen_conflicts(
+        "I am allergic to egg, can I get egg fried rice?", ["egg"]
+    ) == ("egg",)
+    assert tracker.detect_requested_allergen_conflicts(
+        "I have an allergy to egg, please order egg curry", ["egg"]
+    ) == ("egg",)
+    assert tracker.detect_requested_allergen_conflicts(
+        "no paneer, get me cheese dosa", ["dairy"]
+    ) == ("dairy",)
+    assert tracker.detect_requested_allergen_conflicts(
+        "no paneer, cheese dosa", ["dairy"]
+    ) == ("dairy",)
+    assert tracker.detect_requested_allergen_conflicts(
+        "paneer tikka without butter", ["dairy"]
+    ) == ("dairy",)
+    assert tracker.detect_requested_allergen_conflicts(
+        "I don't like milk, but I want cheese pizza", ["dairy"]
+    ) == ("dairy",)
+
+    # 5. Word boundaries & plant-based homonyms
+    assert tracker.detect_requested_allergen_conflicts("eggplant bharta please", ["egg"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("coconut milk curry", ["dairy"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("peanut butter toast", ["dairy"]) == ()
+    assert tracker.detect_requested_allergen_conflicts("peanut butter toast", ["peanut"]) == ("peanut",)
