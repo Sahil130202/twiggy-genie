@@ -507,4 +507,37 @@ Following approval of Wave 1 (`9799505` / `bd32eee`), the **F-05 production head
 - **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
 
-**Status**: Mandatory milestones **M1–M6**, **Wave 1 (all 4 P0 blockers)**, and **Wave 2 (Batch A & Batch B)** are implemented and verified against PostgreSQL `16.16`. Ready for Wave 2 review before proceeding to Wave 3.
+---
+
+## 12. Production-Hardening Wave 2C (F-09, F-19, F-24 & F-12)
+
+Following approval of Wave 2 Batch A & B (`fa61a9e`, `fad096b`, `c693bb0`), the remaining **P1 production-readiness items** and **F-12** were implemented (`acde715`) and verified against PostgreSQL `16.16` and Redis `7`:
+
+- **F-09 — Redis Multi-Worker Rate Limiter & Bounded Fallback (`backend/app/core/rate_limit.py`, `config.py`, `main.py`, `api/{auth,eval_auth,chat,orders}.py`, `mcp_server/middleware.py`)**:
+  - Added `RedisSlidingWindowRateLimiter` executing an atomic Lua sliding-window script (`ZREMRANGEBYSCORE`/`ZCARD`/`ZADD`/`PEXPIRE`) driven strictly by **Redis server `TIME`** with automatic key TTL expiry.
+  - Production default fails closed (`RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed` -> `503 RATE_LIMITER_UNAVAILABLE`). Explicit `fallback_local` mode degrades to bounded per-worker LRU/TTL throttling (`max_keys=10,000`) and emits structured `degraded_rate_limit_protection` warnings.
+  - `/livez` stays independent of Redis (`200`), while `/readyz` checks both PostgreSQL and Redis (`503` on outage).
+- **F-19 — Bounded Pagination & DB Read-Path Scalability (`backend/app/services/order_service.py`, `lifecycle_service.py`, `api/{orders,conversations}.py`, `schemas/{order,chat}.py`)**:
+  - Added bounded `limit`/`offset` pagination + `has_more` to `GET /api/orders`, `GET /api/conversations`, and `GET /api/conversations/{id}/messages` while preserving backward-compatible response envelopes.
+  - Terminal (`DELIVERED`/`CANCELLED`) orders and non-due active orders perform **zero `FOR UPDATE` locks and zero write commits**; due orders lock only affected rows and batch-fetch `order_status_events` in a single `IN` query (with safe post-rollback reload under concurrent tracking).
+- **F-24 — Production Operations & Authenticated Encrypted Backups (`docker-compose.prod.yml`, `backend/Dockerfile`, `core/{db,logging}.py`, `main.py`, `services/{maintenance_service,backup_crypto}.py`, `infra/scripts/{backup,restore}_postgres.sh`, `docs/OPERATIONS.md`)**:
+  - Added `docker-compose.prod.yml` with explicit required secrets, internal-only PostgreSQL + Redis (zero host ports), non-root `appuser`/`node`, CPU/memory resource limits, graceful Uvicorn shutdown (`--timeout-graceful-shutdown 30`), and `GEMINI_MODEL=gemini-3.5-flash-lite` default.
+  - Enforced PostgreSQL session timeouts (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `command_timeout`), split `/livez` and `/readyz` while keeping `/health`, added `X-Request-Id` correlation propagation + recursive secret redaction in `JsonLogFormatter`, and added safe retention cleanup (`maintenance_service.py`) for expired confirmations (preserving order-referenced rows), expired `revoked_tokens`, and expired `is_eval_user=true` accounts.
+  - Implemented streaming chunked **AES-256-GCM** encrypted backups (`TWIGGYGCM1`, PBKDF2-HMAC-SHA256 `600,000` iterations, per-chunk AAD) so plaintext dumps never touch disk, GCM authenticity is verified prior to restore, and production/non-empty databases are protected against accidental destruction.
+- **F-12 — Structured Catalog Actions & Server-Authoritative Spending Cap (`backend/app/services/cart_service.py`, `schemas/cart.py`, `frontend/src/lib/catalogActions.ts`, `frontend/src/app/api/{cart/items,restaurants/[restaurantId]/menu}/route.ts`, `CatalogCards.tsx`, `GenieWorkspace.tsx`)**:
+  - Eliminated untrusted restaurant/dish name and internal ID interpolation into `role="user"` chat prompts; catalog UI actions now invoke authenticated same-origin BFF routes directly.
+  - `CartService` resolves `conversations.active_max_total_inr` (and `active_unsupported_allergens`) from PostgreSQL on every cart mutation and clamps `min(server_cap, client_cap)` so browser requests can never raise or bypass the active request spending cap, while preserving all M5 safety checks and confirmation invalidation.
+
+### Wave 2C Verification Results (PostgreSQL `16.16` & Redis `7`)
+- **Backend pytest suite**: **`306 passed`** (`0 failed`, `0 warnings`, `81.09s`), including `14/14` new Wave 2C integration tests (`test_wave2c_rate_limit_redis.py` across 2 independent app instances sharing Redis `7`, auth failure, timeout, and live Redis container restart recovery; `test_wave2c_pagination_scalability.py`; `test_wave2c_operations.py`).
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Frontend tests, typecheck & build**: **`23/23 passed`** (`3` new F-12 tests + `12` F-21/F-22 + `8` M4B), `tsc --noEmit` (`0` errors), `next build` (`PASS`, `18/18` static + dynamic routes).
+- **Live AES-256-GCM Backup & Restore Drill (PostgreSQL `16.16`)**:
+  - Backed up `twiggy_genie_eval` (`449,851` plaintext bytes -> `450,040`-byte `chmod 600` `.dump.gcm`, zero plaintext/SQL/PGDMP markers).
+  - Tampered 1-byte archive rejected **before touching PostgreSQL** (`exit 2`, GCM auth failure at chunk 6).
+  - Protected DB guard blocked restore into `twiggy_genie` (`exit 3`); non-empty DB guard blocked repeat restore into populated 15-table DB (`exit 3`).
+  - Restored cleanly into fresh disposable `twiggy_restore_drill`: `alembic_rev=0004_add_revoked_tokens`, `pg_trgm=1`, `restaurants=120`, `dishes=3000`, then dropped disposable DB and removed temporary archives.
+- **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`), `docker compose -f docker-compose.prod.yml config -q` (`PASS`).
+- **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
+
+**Status**: Mandatory milestones **M1–M6**, **Wave 1 (all 4 P0 blockers)**, **Wave 2 (Batch A & B)**, and **Wave 2C (F-09, F-19, F-24, F-12)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 2C review before proceeding to Wave 3.
