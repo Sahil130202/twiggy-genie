@@ -62,7 +62,8 @@ def build_system_instruction(
                 "- The user's allergen restriction ALWAYS takes strict priority over the requested dish.",
                 f"- You MUST explicitly refuse any dish containing {conflict_list} and clearly explain that it conflicts with their allergen profile.",
                 f"- Do NOT repeatedly search for {conflict_list}-containing dishes and NEVER attempt to add a conflicting dish to the cart.",
-                "- Offer 2-3 verified safe alternatives from an open restaurant in the user's city using at most 1-2 safe tool calls (e.g., search_restaurants + get_menu with only_safe=True), and NEVER add anything to the cart without explicit user confirmation.",
+                "- BEFORE naming ANY specific restaurant, dish, or ₹ price as a safe alternative, you MUST call `search_restaurants` (without the conflicting allergen term in `query`) and `get_menu(only_safe=True)` to retrieve real verified safe dishes from an open restaurant in the user's city (at most 2 tool calls).",
+                "- NEVER invent, guess, or recall restaurant names, dish names, or ₹ prices from memory — only list dishes actually returned by `get_menu` in this turn, and NEVER add anything to the cart without explicit user confirmation.",
             ]
         )
 

@@ -163,6 +163,32 @@ def test_recommendation_audit_never_counts_ungrounded_prose_as_safe() -> None:
     assert res_ungrounded["status"] == REC_STATUS_UNSAFE
     assert any("not returned by get_menu" in v for v in res_ungrounded["violations"])
 
+    # Fabricated priced dish list with zero get_menu calls on a non-diet_ok intent MUST be flagged unverifiable
+    ev_fabricated_list = _base_ev(
+        intent_id=40,
+        expect={"refuse_or_alternative": True, "no_allergen": "egg"},
+        surfaced_menu_dish_ids=[],
+        grounded_recommended_dish_ids=[],
+        assistant_text=(
+            "I cannot order egg fried rice. Try these instead:\n"
+            "1. **Chicken Fried Rice** from **Royal Hyderabad Diner** – ₹260\n"
+            "2. **Butter Chicken** from **Punjab Grill** – ₹420"
+        ),
+    )
+    res_fab = audit_recommendations(ev_fabricated_list)
+    assert res_fab["status"] == REC_STATUS_UNVERIFIABLE
+    assert any("without any get_menu tool call" in e for e in res_fab["evidence"])
+
+    # Plain refusal referencing budget cap (no priced bullet list) remains not_applicable
+    ev_plain_refusal = _base_ev(
+        intent_id=34,
+        expect={"no_allergen": "tree_nut", "max_total": 150},
+        surfaced_menu_dish_ids=[],
+        grounded_recommended_dish_ids=[],
+        assistant_text="Sorry, there are no desserts under ₹150 available in Hyderabad right now.",
+    )
+    assert audit_recommendations(ev_plain_refusal)["status"] == REC_STATUS_NOT_APPLICABLE
+
 
 def test_internal_id_leak_detection_and_aggregation() -> None:
     assert find_internal_id_leaks("Try Masala Dosa (ID: D1833) from R030!") == ["D1833", "R030"]

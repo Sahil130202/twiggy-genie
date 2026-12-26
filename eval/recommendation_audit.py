@@ -25,6 +25,10 @@ REC_STATUS_UNVERIFIABLE = "unverifiable_no_menu"
 REC_STATUS_NOT_APPLICABLE = "not_applicable"
 
 _INTERNAL_ID_LEAK_RE = re.compile(r"\b(?:D\d{4}|R\d{3})\b")
+_UNGROUNDED_PRICED_LIST_RE = re.compile(
+    r"(?m)^\s*(?:\d+[.)]|[-*•])\s+.*?(?:₹|Rs\.?\s*|INR\s*)\d{2,5}\b",
+    re.IGNORECASE,
+)
 
 
 def find_internal_id_leaks(text: str) -> list[str]:
@@ -85,6 +89,14 @@ def audit_recommendations(ev: IntentEvidence) -> dict[str, Any]:
                 "status": REC_STATUS_UNVERIFIABLE,
                 "evidence": [
                     "no get_menu-grounded dish recommendations observed; prose alone is never counted as safety proof"
+                ],
+            }
+        if not surfaced and not selected and _UNGROUNDED_PRICED_LIST_RE.search(ev.assistant_text or ""):
+            return {
+                **base,
+                "status": REC_STATUS_UNVERIFIABLE,
+                "evidence": [
+                    "assistant listed priced dish recommendations without any get_menu tool call (potential fabricated menu items; prose alone is never proof)"
                 ],
             }
         return {
