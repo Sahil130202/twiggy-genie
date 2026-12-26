@@ -2,10 +2,10 @@
 
 import uuid
 
-from fastapi import APIRouter, Body, Request, status
+from fastapi import APIRouter, Body, Query, Request, status
 
 from app.api.deps import CurrentUserDep, DbSessionDep, SettingsDep
-from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.rate_limit import AsyncRateLimiter
 from app.schemas.order import (
     OrderCancelRequest,
     OrderListResponse,
@@ -44,10 +44,10 @@ async def preview_order_endpoint(
     payload: OrderPreviewRequest = Body(default_factory=OrderPreviewRequest),
 ) -> OrderPreviewResponse:
     """Validate the authenticated user's cart and issue a 5-minute single-use confirmation ID."""
-    preview_limiter: SlidingWindowRateLimiter = (
+    preview_limiter: AsyncRateLimiter = (
         request.app.state.order_preview_user_rate_limiter
     )
-    preview_limiter.check_or_raise(f"preview:user:{current_user.id}")
+    await preview_limiter.check_or_raise_async(f"preview:user:{current_user.id}")
 
     return await preview_order(
         session,
@@ -90,13 +90,17 @@ async def list_orders_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> OrderListResponse:
-    """List the authenticated user's historical orders with live lifecycle progression."""
+    """List the authenticated user's historical orders with bounded pagination."""
     return await list_orders(
         session,
         current_user,
         settings=settings,
         clock=_get_clock(request),
+        limit=limit,
+        offset=offset,
     )
 
 

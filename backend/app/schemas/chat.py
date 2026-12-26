@@ -48,6 +48,9 @@ class ConversationListResponse(BaseModel):
 
     conversations: list[ConversationResponse]
     total_count: int
+    limit: int = 50
+    offset: int = 0
+    has_more: bool = False
 
 
 class ConversationMessageResponse(BaseModel):
@@ -63,8 +66,11 @@ class ConversationMessageResponse(BaseModel):
 
 
 class ConversationMessagesResponse(BaseModel):
-    """Chronological transcript of messages for an owned conversation."""
+    """Paginated chronological transcript of messages for an owned conversation."""
 
     conversation_id: uuid.UUID
     messages: list[ConversationMessageResponse]
     total_count: int
+    limit: int = 100
+    offset: int = 0
+    has_more: bool = False

@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AppError
 from app.models.cart import Cart, CartItem
 from app.models.catalog import Dish, Restaurant
+from app.models.conversation import Conversation
 from app.models.order import OrderConfirmation
 from app.models.user import User
 from app.schemas.cart import (
@@ -347,6 +348,93 @@ async def get_cart(
     )
 
 
+async def _resolve_server_conversation_constraints(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    conversation_id: uuid.UUID | None,
+    client_max_total_inr: int | None,
+) -> tuple[int | None, list[str]]:
+    """Resolve authoritative persisted spending cap & unsupported allergens from PostgreSQL (F-12).
+
+    Security invariants:
+    - Never trusts browser-supplied `max_total_inr` as authoritative when a persisted
+      conversation cap exists in PostgreSQL.
+    - Client input can only tighten (`min(server_cap, client_cap)`), NEVER increase
+      or bypass the persisted server cap.
+    - Cross-user or nonexistent explicit `conversation_id` fails cleanly with 404.
+    - Even if a client omits `conversation_id`, checks the user's most recently updated
+      conversation so stripping `conversation_id` cannot bypass an active cap.
+    """
+    conv: Conversation | None
+    if conversation_id is not None:
+        conv = (
+            await session.execute(
+                select(Conversation).where(
+                    Conversation.id == conversation_id,
+                    Conversation.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if conv is None:
+            raise AppError(
+                code="RESOURCE_NOT_FOUND",
+                message="Conversation not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+    else:
+        conv = (
+            await session.execute(
+                select(Conversation)
+                .where(Conversation.user_id == user_id)
+                .order_by(
+                    Conversation.updated_at.desc(),
+                    Conversation.created_at.desc(),
+                    Conversation.id.desc(),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    server_cap = conv.active_max_total_inr if conv is not None else None
+    conv_unsupported = (
+        list(conv.active_unsupported_allergens or []) if conv is not None else []
+    )
+
+    if server_cap is not None and client_max_total_inr is not None:
+        effective_cap: int | None = min(server_cap, client_max_total_inr)
+    elif server_cap is not None:
+        effective_cap = server_cap
+    else:
+        effective_cap = client_max_total_inr
+
+    return effective_cap, conv_unsupported
+
+
+def _validate_dish_orderable_with_conversation_allergens(
+    user: User,
+    dish: Dish,
+    restaurant: Restaurant,
+    extra_unsupported_allergens: list[str],
+) -> None:
+    """Enforce open restaurant, available dish, and SafetyGuardrailService incl. active chat allergens."""
+    if not extra_unsupported_allergens:
+        _validate_dish_orderable_for_cart(user, dish, restaurant)
+        return
+
+    from types import SimpleNamespace
+
+    effective_user = SimpleNamespace(
+        id=user.id,
+        diet=user.diet,
+        allergens=list(user.allergens or []),
+        unsupported_allergens=sorted(
+            set(user.unsupported_allergens or []) | set(extra_unsupported_allergens)
+        ),
+    )
+    _validate_dish_orderable_for_cart(effective_user, dish, restaurant)  # type: ignore[arg-type]
+
+
 async def add_cart_item(
     session: AsyncSession,
     user: User,
@@ -357,11 +445,21 @@ async def add_cart_item(
     """Atomically validate and add/increment/replace a dish in the authenticated user's cart."""
     try:
         locked_user = await _lock_and_reload_user(session, user.id)
+        effective_max_total_inr, conv_unsupported = (
+            await _resolve_server_conversation_constraints(
+                session,
+                locked_user.id,
+                conversation_id=payload.conversation_id,
+                client_max_total_inr=payload.max_total_inr,
+            )
+        )
         dish, restaurant = await _load_dish_with_restaurant(session, payload.dish_id)
 
         # Validate restaurant open, dish available, and SafetyGuardrailService BEFORE
         # touching any existing cart rows (failed replace_cart never destroys cart).
-        _validate_dish_orderable_for_cart(locked_user, dish, restaurant)
+        _validate_dish_orderable_with_conversation_allergens(
+            locked_user, dish, restaurant, conv_unsupported
+        )
 
         cart = await _get_or_create_locked_cart(session, locked_user.id)
         existing_items = await _get_locked_cart_items(session, cart.id)
@@ -388,7 +486,7 @@ async def add_cart_item(
 
         if payload.replace_cart:
             prospective_total_inr = dish.price * payload.quantity
-            _enforce_request_max_total(prospective_total_inr, payload.max_total_inr)
+            _enforce_request_max_total(prospective_total_inr, effective_max_total_inr)
 
             # Clear existing items and insert replacement dish atomically.
             if existing_items:
@@ -447,7 +545,7 @@ async def add_cart_item(
                 for item in existing_items
                 if item.dish_id != dish.id
             )
-            _enforce_request_max_total(prospective_total_inr, payload.max_total_inr)
+            _enforce_request_max_total(prospective_total_inr, effective_max_total_inr)
 
             cart.restaurant_id = restaurant.id
             if existing_target is not None:
@@ -489,6 +587,14 @@ async def update_cart_item_quantity(
     """Atomically set a cart item's absolute quantity after live safety and budget checks."""
     try:
         locked_user = await _lock_and_reload_user(session, user.id)
+        effective_max_total_inr, conv_unsupported = (
+            await _resolve_server_conversation_constraints(
+                session,
+                locked_user.id,
+                conversation_id=payload.conversation_id,
+                client_max_total_inr=payload.max_total_inr,
+            )
+        )
         cart = await _get_locked_cart(session, locked_user.id)
         if cart is None:
             raise AppError(
@@ -521,14 +627,16 @@ async def update_cart_item_quantity(
         target_dish, target_restaurant = dish_map[dish_id]
 
         # Revalidate live availability, open status, and SafetyGuardrailService.
-        _validate_dish_orderable_for_cart(locked_user, target_dish, target_restaurant)
+        _validate_dish_orderable_with_conversation_allergens(
+            locked_user, target_dish, target_restaurant, conv_unsupported
+        )
 
         prospective_total_inr = sum(
             dish_map[item.dish_id][0].price
             * (payload.quantity if item.dish_id == dish_id else item.quantity)
             for item in existing_items
         )
-        _enforce_request_max_total(prospective_total_inr, payload.max_total_inr)
+        _enforce_request_max_total(prospective_total_inr, effective_max_total_inr)
 
         target_item.quantity = payload.quantity
         target_item.updated_at = datetime.now(timezone.utc)

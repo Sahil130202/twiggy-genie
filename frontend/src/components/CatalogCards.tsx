@@ -5,13 +5,13 @@ import { MenuDishItem, MenuRestaurantInfo, RestaurantSearchItem } from "@/lib/ty
 
 interface RestaurantCardsProps {
   restaurants: RestaurantSearchItem[];
-  onQuickPrompt?: (prompt: string) => void;
+  onViewMenu?: (restaurantId: string) => void;
   disabled?: boolean;
 }
 
 export function RestaurantCards({
   restaurants,
-  onQuickPrompt,
+  onViewMenu,
   disabled = false,
 }: RestaurantCardsProps) {
   if (restaurants.length === 0) return null;
@@ -63,11 +63,11 @@ export function RestaurantCards({
             </dl>
           </div>
 
-          {onQuickPrompt && (
+          {onViewMenu && (
             <button
               type="button"
               disabled={disabled}
-              onClick={() => onQuickPrompt(`Show me the menu for ${r.name} (${r.id}).`)}
+              onClick={() => onViewMenu(r.id)}
               className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:border-amber-400 hover:text-amber-200 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
             >
               View menu
@@ -82,14 +82,14 @@ export function RestaurantCards({
 interface MenuCardsProps {
   restaurant: MenuRestaurantInfo;
   dishes: MenuDishItem[];
-  onQuickPrompt?: (prompt: string) => void;
+  onAddDish?: (dishId: string, dishName: string) => void;
   disabled?: boolean;
 }
 
 export function MenuCards({
   restaurant,
   dishes,
-  onQuickPrompt,
+  onAddDish,
   disabled = false,
 }: MenuCardsProps) {
   return (
@@ -167,11 +167,11 @@ export function MenuCards({
 
               <div className="flex items-center gap-2.5">
                 <span className="font-semibold text-white">{formatCurrencyInr(dish.price)}</span>
-                {onQuickPrompt && dish.is_orderable && (
+                {onAddDish && dish.is_orderable && (
                   <button
                     type="button"
                     disabled={disabled}
-                    onClick={() => onQuickPrompt(`Add 1 ${dish.name} (${dish.id}) to my cart.`)}
+                    onClick={() => onAddDish(dish.id, dish.name)}
                     className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300"
                   >
                     Add

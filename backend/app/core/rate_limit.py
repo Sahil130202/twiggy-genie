@@ -1,13 +1,66 @@
-"""Per-IP sliding-window rate limiter with trusted-proxy-aware client IP resolution."""
+"""Sliding-window rate limiters: atomic Redis Lua (F-09) and bounded in-memory fallback.
 
-from collections import defaultdict, deque
+Provides:
+- Trusted-proxy-aware client IP resolution (`get_client_ip`).
+- `SlidingWindowRateLimiter`: bounded LRU/TTL-evicting in-memory sliding-window
+  limiter for local development, unit tests, and explicit degraded fallback.
+- `RedisSlidingWindowRateLimiter`: multi-worker atomic sliding-window limiter
+  using Redis server `TIME` inside a single Lua script with automatic `PEXPIRE`
+  TTL and configurable failure mode (`fail_closed` production default -> HTTP 503;
+  `fallback_local` explicit degraded fallback with structured warning log).
+"""
+
+import asyncio
+from collections import OrderedDict, deque
+import logging
 import math
 import threading
 import time
+from typing import Literal, Protocol
+import uuid
 
 from fastapi import Request, status
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.core.errors import AppError
+
+logger = logging.getLogger(__name__)
+
+# Atomic sliding-window Lua script using Redis server TIME (immune to worker clock skew).
+# KEYS[1] = sorted-set key
+# ARGV[1] = max_requests
+# ARGV[2] = window_ms
+# ARGV[3] = unique member nonce
+# Returns: {allowed (0|1), retry_after_seconds}
+_REDIS_SLIDING_WINDOW_LUA = """
+local key = KEYS[1]
+local max_requests = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local nonce = ARGV[3]
+
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local cutoff = now_ms - window_ms
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+
+if count >= max_requests then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    local retry_ms = window_ms
+    if oldest and oldest[2] then
+        retry_ms = math.max(1000, (tonumber(oldest[2]) + window_ms) - now_ms)
+    end
+    redis.call('PEXPIRE', key, window_ms + 1000)
+    return {0, math.ceil(retry_ms / 1000)}
+end
+
+local member = tostring(now_ms) .. ':' .. nonce
+redis.call('ZADD', key, now_ms, member)
+redis.call('PEXPIRE', key, window_ms + 1000)
+return {1, 0}
+"""
 
 
 def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
@@ -32,14 +85,40 @@ def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
     return hops[0] if hops else peer_ip
 
 
-class SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window per-key rate limiter."""
+class AsyncRateLimiter(Protocol):
+    """Common async protocol implemented by both local and Redis rate limiters."""
 
-    def __init__(self, max_requests: int, window_seconds: int) -> None:
+    async def check_or_raise_async(self, key: str, *, now: float | None = None) -> None: ...
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe, memory-bounded in-memory sliding-window per-key rate limiter.
+
+    Enforces `max_keys` with automatic expired-bucket pruning and LRU eviction so
+    attacker-generated rotating keys can never grow memory unboundedly (F-09).
+    """
+
+    def __init__(
+        self,
+        max_requests: int,
+        window_seconds: int,
+        *,
+        max_keys: int = 10_000,
+    ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self.max_keys = max(1, max_keys)
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = threading.Lock()
+        self._ops_since_prune = 0
+
+    def _prune_expired_locked(self, cutoff: float) -> None:
+        """Evict keys whose newest timestamp is already outside the sliding window."""
+        stale_keys = [
+            k for k, bucket in self._buckets.items() if not bucket or bucket[-1] <= cutoff
+        ]
+        for k in stale_keys:
+            self._buckets.pop(k, None)
 
     def check_or_raise(self, key: str, *, now: float | None = None) -> None:
         """Record a request for key or raise HTTP 429 RATE_LIMIT_EXCEEDED."""
@@ -47,7 +126,22 @@ class SlidingWindowRateLimiter:
         cutoff = ts - self.window_seconds
 
         with self._lock:
-            bucket = self._buckets[key]
+            self._ops_since_prune += 1
+            if self._ops_since_prune >= 256:
+                self._prune_expired_locked(cutoff)
+                self._ops_since_prune = 0
+
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= self.max_keys:
+                    self._prune_expired_locked(cutoff)
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                bucket = deque()
+                self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
+
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
 
@@ -61,3 +155,132 @@ class SlidingWindowRateLimiter:
                 )
 
             bucket.append(ts)
+
+    async def check_or_raise_async(self, key: str, *, now: float | None = None) -> None:
+        self.check_or_raise(key, now=now)
+
+    @property
+    def tracked_key_count(self) -> int:
+        with self._lock:
+            return len(self._buckets)
+
+
+class RedisSlidingWindowRateLimiter:
+    """Atomic multi-worker Redis sliding-window rate limiter using Redis server TIME."""
+
+    def __init__(
+        self,
+        *,
+        redis_client: Redis,
+        namespace: str,
+        max_requests: int,
+        window_seconds: int,
+        failure_mode: Literal["fail_closed", "fallback_local"] = "fail_closed",
+        fallback_max_keys: int = 10_000,
+    ) -> None:
+        self._redis = redis_client
+        self._namespace = namespace.strip() or "default"
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.failure_mode = failure_mode
+        self._script = self._redis.register_script(_REDIS_SLIDING_WINDOW_LUA)
+        self._fallback = (
+            SlidingWindowRateLimiter(
+                max_requests=max_requests,
+                window_seconds=window_seconds,
+                max_keys=fallback_max_keys,
+            )
+            if failure_mode == "fallback_local"
+            else None
+        )
+
+    def redis_key(self, key: str) -> str:
+        return f"twiggy:rl:{self._namespace}:{key}"
+
+    async def check_or_raise_async(self, key: str, *, now: float | None = None) -> None:
+        _ = now  # Authoritative Redis server TIME is used inside Lua.
+        full_key = self.redis_key(key)
+        window_ms = self.window_seconds * 1000
+        nonce = uuid.uuid4().hex
+
+        try:
+            result = await self._script(
+                keys=[full_key],
+                args=[self.max_requests, window_ms, nonce],
+            )
+        except (RedisError, TimeoutError, asyncio.TimeoutError, OSError) as exc:
+            if self.failure_mode == "fallback_local" and self._fallback is not None:
+                logger.warning(
+                    "Redis rate limiter unavailable; using degraded per-worker local fallback",
+                    extra={
+                        "event": "degraded_rate_limit_protection",
+                        "namespace": self._namespace,
+                        "failure_mode": "fallback_local",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                self._fallback.check_or_raise(key)
+                return
+
+            logger.error(
+                "Redis rate limiter unavailable; failing closed with 503",
+                extra={
+                    "event": "rate_limiter_unavailable",
+                    "namespace": self._namespace,
+                    "failure_mode": "fail_closed",
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise AppError(
+                code="RATE_LIMITER_UNAVAILABLE",
+                message="Rate limiting service is temporarily unavailable. Please retry shortly.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        allowed = int(result[0]) if isinstance(result, (list, tuple)) and len(result) >= 2 else 0
+        retry_after = (
+            max(1, int(result[1]))
+            if isinstance(result, (list, tuple)) and len(result) >= 2
+            else 1
+        )
+        if allowed != 1:
+            raise AppError(
+                code="RATE_LIMIT_EXCEEDED",
+                message="Rate limit exceeded. Please try again later.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def build_redis_client(
+    redis_url: str,
+    *,
+    socket_timeout_seconds: float = 1.5,
+    connect_timeout_seconds: float = 2.0,
+) -> Redis:
+    """Create a configured async Redis client with strict socket/connect timeouts."""
+    return Redis.from_url(
+        redis_url,
+        encoding="utf-8",
+        decode_responses=True,
+        socket_timeout=socket_timeout_seconds,
+        socket_connect_timeout=connect_timeout_seconds,
+        retry_on_timeout=False,
+    )
+
+
+async def check_redis_health(
+    redis_client: Redis,
+    *,
+    timeout_seconds: float = 2.0,
+) -> tuple[bool, float | None]:
+    """Verify Redis connectivity with a bounded PING timeout for /readyz."""
+    start = time.perf_counter()
+    try:
+        pong = await asyncio.wait_for(redis_client.ping(), timeout=timeout_seconds)
+        if not pong:
+            return False, None
+        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return True, elapsed_ms
+    except Exception:
+        return False, None

@@ -24,6 +24,7 @@ class CartItemAddRequest(BaseModel):
     quantity: int = Field(default=1, ge=1, le=MAX_CART_ITEM_QUANTITY)
     max_total_inr: int | None = Field(default=None, gt=0, le=10_000_000)
     replace_cart: bool = False
+    conversation_id: uuid.UUID | None = None
 
     @field_validator("dish_id", mode="after")
     @classmethod
@@ -41,6 +42,7 @@ class CartItemUpdateRequest(BaseModel):
 
     quantity: int = Field(ge=1, le=MAX_CART_ITEM_QUANTITY)
     max_total_inr: int | None = Field(default=None, gt=0, le=10_000_000)
+    conversation_id: uuid.UUID | None = None
 
 
 class CartItemResponse(BaseModel):

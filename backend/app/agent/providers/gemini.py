@@ -62,7 +62,7 @@ class GeminiProvider(LLMProvider):
         self,
         *,
         api_key: str,
-        model: str = "gemini-helium",
+        model: str = "gemini-3.5-flash-lite",
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         retry_base_delay_seconds: float = 0.5,
@@ -71,7 +71,7 @@ class GeminiProvider(LLMProvider):
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._api_key = api_key.strip()
-        self._model = model.strip() or "gemini-helium"
+        self._model = model.strip() or "gemini-3.5-flash-lite"
         self._timeout_seconds = timeout_seconds
         self._max_retries = max(0, max_retries)
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)

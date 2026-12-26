@@ -50,9 +50,11 @@ from app.services.eta_service import ETAService
 from app.services.lifecycle_service import (
     CANCELLABLE_STATUSES,
     LIFECYCLE_STATUS_RANK,
+    TERMINAL_STATUSES,
     ClockFn,
     advance_locked_order_lifecycle,
     get_authoritative_utc_now,
+    has_due_lifecycle_transition,
 )
 from app.services.safety_service import SafetyGuardrailService
 
@@ -977,37 +979,168 @@ async def list_orders(
     *,
     settings: Settings,
     clock: ClockFn | None = None,
+    limit: int = 20,
+    offset: int = 0,
 ) -> OrderListResponse:
-    """List all orders owned by the authenticated user with deterministic lifecycle progression."""
-    try:
-        orders = list(
-            (
-                await session.execute(
-                    select(Order)
-                    .where(Order.user_id == user.id)
-                    .order_by(Order.id.asc())
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if orders:
-            now_utc = await get_authoritative_utc_now(session, clock)
-            for order in orders:
-                await advance_locked_order_lifecycle(
-                    session, order, now_utc=now_utc, settings=settings
-                )
-            await session.commit()
-    except Exception:
-        await session.rollback()
-        raise
+    """List paginated orders for the authenticated user without locking terminal orders (F-19).
 
-    # Sort newest placed orders first deterministically.
-    orders.sort(key=lambda o: (o.placed_at, o.id), reverse=True)
+    Read-path scalability guarantees:
+    - Bounded `limit` / `offset` pagination ordered newest-first (`placed_at DESC, id DESC`).
+    - Terminal orders (`DELIVERED`, `CANCELLED`) and active orders not yet due for a
+      lifecycle transition are NEVER locked with `FOR UPDATE` and trigger ZERO write commits.
+    - When non-terminal orders on the page are due for advancement, ONLY those orders are
+      locked (`ORDER BY id ASC FOR UPDATE`) and their existing `order_status_events` are
+      batch-fetched in a single `IN` query (zero N+1 queries).
+    """
+    from sqlalchemy import func as sa_func
+
+    user_id = user.id
+
+    total = int(
+        (
+            await session.execute(
+                select(sa_func.count(Order.id)).where(Order.user_id == user_id)
+            )
+        ).scalar_one()
+    )
+
+    if total == 0 or offset >= total:
+        await session.rollback()
+        return OrderListResponse(
+            orders=[],
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=False,
+        )
+
+    orders = list(
+        (
+            await session.execute(
+                select(Order)
+                .where(Order.user_id == user_id)
+                .order_by(Order.placed_at.desc(), Order.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    non_terminal = [o for o in orders if o.status not in TERMINAL_STATUSES]
+    if non_terminal:
+        now_utc = await get_authoritative_utc_now(session, clock)
+        due_ids = [
+            o.id
+            for o in non_terminal
+            if has_due_lifecycle_transition(o, now_utc=now_utc, settings=settings)
+        ]
+        if due_ids:
+            page_order_ids = [o.id for o in orders]
+            try:
+                locked_orders = list(
+                    (
+                        await session.execute(
+                            select(Order)
+                            .where(
+                                Order.id.in_(due_ids),
+                                Order.user_id == user_id,
+                                Order.status.notin_(TERMINAL_STATUSES),
+                            )
+                            .order_by(Order.id.asc())
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if locked_orders:
+                    locked_ids = [o.id for o in locked_orders]
+                    # Batch-fetch existing status events across all locked orders (1 query, zero N+1).
+                    existing_by_order: dict[uuid.UUID, set[str]] = {
+                        oid: set() for oid in locked_ids
+                    }
+                    event_rows = (
+                        await session.execute(
+                            select(
+                                OrderStatusEvent.order_id,
+                                OrderStatusEvent.status,
+                            ).where(OrderStatusEvent.order_id.in_(locked_ids))
+                        )
+                    ).all()
+                    for oid, st in event_rows:
+                        existing_by_order[oid].add(st)
+
+                    any_advanced = False
+                    for locked_order in locked_orders:
+                        if await advance_locked_order_lifecycle(
+                            session,
+                            locked_order,
+                            now_utc=now_utc,
+                            settings=settings,
+                            existing_statuses=existing_by_order[locked_order.id],
+                        ):
+                            any_advanced = True
+
+                    if any_advanced:
+                        await session.commit()
+                        locked_map = {o.id: o for o in locked_orders}
+                        orders = [locked_map.get(o.id, o) for o in orders]
+                    else:
+                        await session.rollback()
+                        reloaded_map = {
+                            o.id: o
+                            for o in (
+                                await session.execute(
+                                    select(Order).where(
+                                        Order.id.in_(page_order_ids),
+                                        Order.user_id == user_id,
+                                    )
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        }
+                        orders = [
+                            reloaded_map[oid]
+                            for oid in page_order_ids
+                            if oid in reloaded_map
+                        ]
+                else:
+                    await session.rollback()
+                    reloaded_map = {
+                        o.id: o
+                        for o in (
+                            await session.execute(
+                                select(Order).where(
+                                    Order.id.in_(page_order_ids),
+                                    Order.user_id == user_id,
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    }
+                    orders = [
+                        reloaded_map[oid]
+                        for oid in page_order_ids
+                        if oid in reloaded_map
+                    ]
+            except Exception:
+                await session.rollback()
+                raise
+
     hydrated = await _hydrate_orders(session, orders)
-    return OrderListResponse(orders=hydrated, total=len(hydrated))
+    await session.rollback()
+    return OrderListResponse(
+        orders=hydrated,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(hydrated) < total),
+    )
 
 
 async def get_order(
@@ -1018,33 +1151,82 @@ async def get_order(
     settings: Settings,
     clock: ClockFn | None = None,
 ) -> OrderResponse:
-    """Retrieve and deterministically advance one owned order; 404 for unknown/cross-user."""
-    try:
-        order = (
-            await session.execute(
-                select(Order)
-                .where(Order.id == order_id, Order.user_id == user.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
-        if order is None:
-            raise AppError(
-                code="RESOURCE_NOT_FOUND",
-                message="Order not found.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
-
-        now_utc = await get_authoritative_utc_now(session, clock)
-        await advance_locked_order_lifecycle(
-            session, order, now_utc=now_utc, settings=settings
+    """Retrieve one owned order; avoids locking/writing when terminal or no stage is due (F-19)."""
+    user_id = user.id
+    order = (
+        await session.execute(
+            select(Order).where(Order.id == order_id, Order.user_id == user_id)
         )
-        await session.commit()
-    except Exception:
+    ).scalar_one_or_none()
+    if order is None:
         await session.rollback()
-        raise
+        raise AppError(
+            code="RESOURCE_NOT_FOUND",
+            message="Order not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    if order.status not in TERMINAL_STATUSES:
+        now_utc = await get_authoritative_utc_now(session, clock)
+        if has_due_lifecycle_transition(order, now_utc=now_utc, settings=settings):
+            try:
+                locked_order = (
+                    await session.execute(
+                        select(Order)
+                        .where(Order.id == order_id, Order.user_id == user_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+                if locked_order is not None:
+                    advanced = await advance_locked_order_lifecycle(
+                        session, locked_order, now_utc=now_utc, settings=settings
+                    )
+                    if advanced:
+                        await session.commit()
+                        order = locked_order
+                    else:
+                        await session.rollback()
+                        reloaded = (
+                            await session.execute(
+                                select(Order).where(
+                                    Order.id == order_id,
+                                    Order.user_id == user_id,
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if reloaded is None:
+                            await session.rollback()
+                            raise AppError(
+                                code="RESOURCE_NOT_FOUND",
+                                message="Order not found.",
+                                status_code=status.HTTP_404_NOT_FOUND,
+                            )
+                        order = reloaded
+                else:
+                    await session.rollback()
+                    reloaded = (
+                        await session.execute(
+                            select(Order).where(
+                                Order.id == order_id,
+                                Order.user_id == user_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if reloaded is None:
+                        await session.rollback()
+                        raise AppError(
+                            code="RESOURCE_NOT_FOUND",
+                            message="Order not found.",
+                            status_code=status.HTTP_404_NOT_FOUND,
+                        )
+                    order = reloaded
+            except Exception:
+                await session.rollback()
+                raise
 
     hydrated = await _hydrate_orders(session, [order])
+    await session.rollback()
     return hydrated[0]
 
 

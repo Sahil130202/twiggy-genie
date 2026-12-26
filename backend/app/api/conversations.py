@@ -2,8 +2,8 @@
 
 import uuid
 
-from fastapi import APIRouter, status
-from sqlalchemy import select
+from fastapi import APIRouter, Query, status
+from sqlalchemy import func, select
 
 from app.api.deps import CurrentUserDep, DbSessionDep
 from app.core.errors import AppError
@@ -70,17 +70,40 @@ async def create_conversation(
 async def list_conversations(
     current_user: CurrentUserDep,
     session: DbSessionDep,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> ConversationListResponse:
-    """List conversations belonging strictly to the authenticated user."""
+    """List paginated conversations belonging strictly to the authenticated user."""
+    total_count = int(
+        (
+            await session.execute(
+                select(func.count(Conversation.id)).where(
+                    Conversation.user_id == current_user.id
+                )
+            )
+        ).scalar_one()
+    )
     rows = (
         await session.execute(
             select(Conversation)
             .where(Conversation.user_id == current_user.id)
-            .order_by(Conversation.updated_at.desc(), Conversation.created_at.desc())
+            .order_by(
+                Conversation.updated_at.desc(),
+                Conversation.created_at.desc(),
+                Conversation.id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
     items = [_to_conversation_response(row) for row in rows]
-    return ConversationListResponse(conversations=items, total_count=len(items))
+    return ConversationListResponse(
+        conversations=items,
+        total_count=total_count,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items) < total_count),
+    )
 
 
 @router.get("/{conversation_id}", response_model=ConversationResponse)
@@ -112,8 +135,10 @@ async def list_conversation_messages(
     conversation_id: uuid.UUID,
     current_user: CurrentUserDep,
     session: DbSessionDep,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> ConversationMessagesResponse:
-    """Retrieve chronological messages for an owned conversation (404 on cross-user)."""
+    """Retrieve paginated chronological messages for an owned conversation (404 on cross-user)."""
     conv = (
         await session.execute(
             select(Conversation).where(
@@ -129,6 +154,16 @@ async def list_conversation_messages(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
+    total_count = int(
+        (
+            await session.execute(
+                select(func.count(ConversationMessage.id)).where(
+                    ConversationMessage.conversation_id == conv.id,
+                    ConversationMessage.role != "system",
+                )
+            )
+        ).scalar_one()
+    )
     rows = (
         await session.execute(
             select(ConversationMessage)
@@ -140,11 +175,16 @@ async def list_conversation_messages(
                 ConversationMessage.created_at.asc(),
                 ConversationMessage.id.asc(),
             )
+            .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
     messages = [_to_message_response(row) for row in rows]
     return ConversationMessagesResponse(
         conversation_id=conv.id,
         messages=messages,
-        total_count=len(messages),
+        total_count=total_count,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(messages) < total_count),
     )

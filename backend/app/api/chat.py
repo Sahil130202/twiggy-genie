@@ -14,7 +14,7 @@ from app.agent.providers.base import LLMProvider, LLMProviderError
 from app.agent.providers.factory import create_llm_provider
 from app.api.deps import SettingsDep
 from app.core.errors import AppError
-from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.rate_limit import AsyncRateLimiter
 from app.core.security import extract_bearer_token, resolve_authenticated_user
 from app.models.conversation import Conversation
 from app.schemas.chat import ChatStreamRequest
@@ -63,9 +63,9 @@ async def stream_chat(
         user_id = user.id
 
         # Enforce per-user chat rate limit before creating conversations or invoking LLM (F-07).
-        chat_limiter: SlidingWindowRateLimiter = request.app.state.chat_user_rate_limiter
+        chat_limiter: AsyncRateLimiter = request.app.state.chat_user_rate_limiter
         try:
-            chat_limiter.check_or_raise(f"chat:user:{user_id}")
+            await chat_limiter.check_or_raise_async(f"chat:user:{user_id}")
         except AppError:
             await session.rollback()
             raise

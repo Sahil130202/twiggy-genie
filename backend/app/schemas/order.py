@@ -159,7 +159,10 @@ class OrderResponse(BaseModel):
 
 
 class OrderListResponse(BaseModel):
-    """Response envelope for GET /api/orders."""
+    """Paginated response envelope for GET /api/orders (backward-compatible)."""
 
     orders: list[OrderResponse]
     total: int
+    limit: int = 20
+    offset: int = 0
+    has_more: bool = False

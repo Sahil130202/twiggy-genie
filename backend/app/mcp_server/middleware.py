@@ -133,7 +133,7 @@ class MCPSecurityASGIApp:
         except AppError as exc:
             if exc.status_code == status.HTTP_401_UNAUTHORIZED:
                 try:
-                    rate_limiter.check_or_raise(f"mcp:unauth:ip:{client_ip}")
+                    await rate_limiter.check_or_raise_async(f"mcp:unauth:ip:{client_ip}")
                 except AppError as rl_exc:
                     await _send_json_error(
                         scope,
@@ -171,7 +171,7 @@ class MCPSecurityASGIApp:
 
         if user_id is None:
             try:
-                rate_limiter.check_or_raise(f"mcp:unauth:ip:{client_ip}")
+                await rate_limiter.check_or_raise_async(f"mcp:unauth:ip:{client_ip}")
             except AppError as rl_exc:
                 await _send_json_error(
                     scope,
@@ -197,7 +197,7 @@ class MCPSecurityASGIApp:
 
         # 3. Primary per-user rate limit (isolated by authenticated user_id; never shared by IP).
         try:
-            rate_limiter.check_or_raise(f"mcp:user:{user_id}")
+            await rate_limiter.check_or_raise_async(f"mcp:user:{user_id}")
         except AppError as exc:
             await _send_json_error(
                 scope,

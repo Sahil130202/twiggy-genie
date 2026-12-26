@@ -126,7 +126,7 @@ async def test_gemini_provider_text_tool_calls_usage_and_none_usage() -> None:
     client, resource = _fake_gemini_client(_handler)
     provider = GeminiProvider(api_key="AIzaSyFakeSecretValue123456", client=client)
     assert provider.provider_name == "gemini"
-    assert provider.model_name == "gemini-helium"
+    assert provider.model_name == "gemini-3.5-flash-lite"
 
     resp1 = await provider.generate(
         system_instruction="Be safe.",
@@ -139,7 +139,7 @@ async def test_gemini_provider_text_tool_calls_usage_and_none_usage() -> None:
     assert resp1.usage == LLMUsage(input_tokens=142, output_tokens=38)
     assert resp1.finish_reason == "requires_action"
     assert resource.calls[0]["store"] is False
-    assert resource.calls[0]["model"] == "gemini-helium"
+    assert resource.calls[0]["model"] == "gemini-3.5-flash-lite"
 
     resp2 = await provider.generate(
         system_instruction="Be safe.",
@@ -495,10 +495,10 @@ async def test_gemini_provider_preserves_thought_signature_across_multi_turn_too
 
 
 async def test_mock_provider_and_factory_configuration() -> None:
-    """Factory defaults to Gemini (`gemini-helium`) and supports OpenAI/Anthropic/Mock."""
+    """Factory defaults to Gemini (`gemini-3.5-flash-lite`) and supports OpenAI/Anthropic/Mock."""
     default_provider = create_llm_provider(Settings(_env_file=None))
     assert isinstance(default_provider, GeminiProvider)
-    assert default_provider.model_name == "gemini-helium"
+    assert default_provider.model_name == "gemini-3.5-flash-lite"
 
     assert isinstance(
         create_llm_provider(Settings(llm_provider="openai", openai_api_key="k")),

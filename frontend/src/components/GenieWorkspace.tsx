@@ -9,6 +9,7 @@ import { MenuCards, RestaurantCards } from "@/components/CatalogCards";
 import { ConfirmationCard } from "@/components/ConfirmationCard";
 import { OrderTrackerPanel } from "@/components/OrderTrackerPanel";
 import { ToolTrace } from "@/components/ToolTrace";
+import { buildAddDishActionPayload, buildMenuFetchPath } from "@/lib/catalogActions";
 import { consumeSSEStream } from "@/lib/sse";
 import {
   describeToolResult,
@@ -157,6 +158,11 @@ export function GenieWorkspace() {
 
   const [composerText, setComposerText] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [catalogActionBusy, setCatalogActionBusy] = useState(false);
+  const [pendingCartReplace, setPendingCartReplace] = useState<{
+    dishId: string;
+    dishName: string;
+  } | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
@@ -680,6 +686,106 @@ export function GenieWorkspace() {
     ],
   );
 
+  async function handleViewMenu(restaurantId: string) {
+    if (catalogActionBusy) return;
+    setGlobalError(null);
+    setCatalogActionBusy(true);
+    try {
+      const path = buildMenuFetchPath(restaurantId);
+      const res = await fetch(path, { cache: "no-store" });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        setGlobalError(formatApiError(errData, "Unable to load restaurant menu."));
+        return;
+      }
+      const menuData = (await res.json()) as {
+        restaurant: MenuRestaurantInfo;
+        dishes: MenuDishItem[];
+      };
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: `menu-${Date.now()}`,
+          role: "assistant",
+          content: "",
+          menu: { restaurant: menuData.restaurant, dishes: menuData.dishes },
+        },
+      ]);
+      setLiveAnnouncement(`Loaded menu for ${menuData.restaurant.name}.`);
+    } catch {
+      setGlobalError("Network error while loading restaurant menu.");
+    } finally {
+      setCatalogActionBusy(false);
+    }
+  }
+
+  async function handleAddDish(
+    dishId: string,
+    dishName: string,
+    replaceCart = false,
+  ) {
+    if (catalogActionBusy) return;
+    setGlobalError(null);
+    setPendingCartReplace(null);
+    setCatalogActionBusy(true);
+    try {
+      // Structured authenticated BFF mutation: never sends untrusted dish names into
+      // user-role chat turns and never supplies browser-controlled max_total_inr (F-12).
+      const payload = buildAddDishActionPayload({
+        dishId,
+        conversationId: activeConversationId,
+        quantity: 1,
+        replaceCart,
+      });
+      const res = await fetch("/api/cart/items", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        if (errData?.error?.code === "DIFFERENT_RESTAURANT_IN_CART" && !replaceCart) {
+          setPendingCartReplace({ dishId, dishName });
+          setLiveAnnouncement(
+            "Your cart has items from another restaurant. Confirm if you want to replace your cart.",
+          );
+          return;
+        }
+        setGlobalError(formatApiError(errData, "Could not add item to cart."));
+        return;
+      }
+      const updatedCart = (await res.json()) as CartState;
+      setCart(updatedCart);
+      setRightTab("cart");
+      // Mark prior order previews stale because cart contents changed.
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.confirmation
+            ? {
+                ...t,
+                confirmationStale: true,
+                confirmationStaleReason:
+                  "Your cart changed after this preview. Review a new preview to confirm.",
+              }
+            : t,
+        ),
+      );
+      setLiveAnnouncement(`Added ${dishName} to your cart.`);
+    } catch {
+      setGlobalError("Network error while adding item to cart.");
+    } finally {
+      setCatalogActionBusy(false);
+    }
+  }
+
   async function handleCancelOrder(orderId: string) {
     setCancellingOrderId(orderId);
     setOrdersError(null);
@@ -974,6 +1080,41 @@ export function GenieWorkspace() {
           </div>
         )}
 
+        {pendingCartReplace && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/50 px-4 py-2.5 text-xs text-amber-100"
+          >
+            <span>
+              Your cart already has items from another restaurant. Replace your cart with{" "}
+              <strong>{pendingCartReplace.dishName}</strong>?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={catalogActionBusy}
+                onClick={() =>
+                  void handleAddDish(
+                    pendingCartReplace.dishId,
+                    pendingCartReplace.dishName,
+                    true,
+                  )
+                }
+                className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                Replace cart
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingCartReplace(null)}
+                className="rounded-md border border-slate-600 px-2.5 py-1 text-[11px] text-slate-200 hover:border-slate-400"
+              >
+                Keep current cart
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Messages Feed */}
         <div
           ref={chatScrollRef}
@@ -1030,8 +1171,8 @@ export function GenieWorkspace() {
                   {turn.role === "assistant" && turn.restaurants && (
                     <RestaurantCards
                       restaurants={turn.restaurants}
-                      disabled={isStreaming}
-                      onQuickPrompt={(p) => void sendMessage(p)}
+                      disabled={isStreaming || catalogActionBusy}
+                      onViewMenu={(rid) => void handleViewMenu(rid)}
                     />
                   )}
 
@@ -1039,8 +1180,8 @@ export function GenieWorkspace() {
                     <MenuCards
                       restaurant={turn.menu.restaurant}
                       dishes={turn.menu.dishes}
-                      disabled={isStreaming}
-                      onQuickPrompt={(p) => void sendMessage(p)}
+                      disabled={isStreaming || catalogActionBusy}
+                      onAddDish={(did, dname) => void handleAddDish(did, dname)}
                     />
                   )}
 

@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -48,7 +48,21 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, ge=1, le=100)
     db_max_overflow: int = Field(default=20, ge=0, le=100)
     db_connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    db_command_timeout_seconds: float = Field(default=20.0, gt=0.0, le=300.0)
+    db_statement_timeout_ms: int = Field(default=15_000, ge=100, le=300_000)
+    db_lock_timeout_ms: int = Field(default=5_000, ge=100, le=60_000)
+    db_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1000, le=300_000)
     db_health_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
+    # Distributed rate limiting (F-09): Redis atomic Lua limiter in production + bounded local fallback
+    rate_limit_backend: Literal["auto", "memory", "redis"] = Field(default="auto")
+    redis_url: str = Field(default="")
+    redis_socket_timeout_seconds: float = Field(default=1.5, gt=0.0, le=30.0)
+    redis_connect_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    rate_limit_redis_failure_mode: Literal["fail_closed", "fallback_local"] = Field(
+        default="fail_closed"
+    )
+    rate_limit_local_max_keys: int = Field(default=10_000, ge=10, le=500_000)
 
     cors_origins: str = Field(default="http://localhost:3000")
     dataset_dir: str = Field(default_factory=_default_dataset_dir)
@@ -97,7 +111,7 @@ class Settings(BaseSettings):
     # Genie AI agent & configurable LLM providers (Gemini default)
     llm_provider: str = Field(default="gemini")
     gemini_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-helium")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite")
     openai_api_key: str = Field(default="")
     openai_model: str = Field(default="gpt-4o-mini")
     anthropic_api_key: str = Field(default="")
@@ -123,6 +137,14 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.normalized_environment in _PRODUCTION_ENVIRONMENTS
+
+    @property
+    def effective_rate_limit_backend(self) -> Literal["memory", "redis"]:
+        if self.rate_limit_backend == "redis":
+            return "redis"
+        if self.rate_limit_backend == "memory":
+            return "memory"
+        return "redis" if self.redis_url.strip() else "memory"
 
     @property
     def eval_token_endpoint_enabled(self) -> bool:

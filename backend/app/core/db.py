@@ -17,14 +17,24 @@ from app.core.config import Settings
 
 
 def build_async_engine(settings: Settings) -> AsyncEngine:
-    """Create a configured SQLAlchemy 2.0 async engine for PostgreSQL/asyncpg."""
+    """Create a configured SQLAlchemy 2.0 async engine with PostgreSQL session timeouts (F-24)."""
     return create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_recycle=1800,
-        connect_args={"timeout": settings.db_connect_timeout_seconds},
+        connect_args={
+            "timeout": settings.db_connect_timeout_seconds,
+            "command_timeout": settings.db_command_timeout_seconds,
+            "server_settings": {
+                "statement_timeout": str(settings.db_statement_timeout_ms),
+                "lock_timeout": str(settings.db_lock_timeout_ms),
+                "idle_in_transaction_session_timeout": str(
+                    settings.db_idle_in_transaction_timeout_ms
+                ),
+            },
+        },
     )
 
 

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request, status
 
 from app.api.deps import CurrentUserDep, DbSessionDep, SettingsDep
 from app.core.constants import normalize_email
-from app.core.rate_limit import SlidingWindowRateLimiter, get_client_ip
+from app.core.rate_limit import AsyncRateLimiter, get_client_ip
 from app.core.security import extract_bearer_token, revoke_token
 from app.schemas.auth import (
     AuthTokenResponse,
@@ -31,8 +31,8 @@ async def register_endpoint(
 ) -> AuthTokenResponse:
     """Create a new user account, default city-centroid address, and signed JWT."""
     client_ip = get_client_ip(request, settings.trusted_proxy_ips_set)
-    register_limiter: SlidingWindowRateLimiter = request.app.state.auth_register_ip_rate_limiter
-    register_limiter.check_or_raise(f"register:ip:{client_ip}")
+    register_limiter: AsyncRateLimiter = request.app.state.auth_register_ip_rate_limiter
+    await register_limiter.check_or_raise_async(f"register:ip:{client_ip}")
 
     user, token, expires_in = await register_user(session, payload, settings)
     return AuthTokenResponse(
@@ -55,10 +55,10 @@ async def login_endpoint(
 ) -> AuthTokenResponse:
     """Authenticate an existing account with email/password and return a signed JWT."""
     client_ip = get_client_ip(request, settings.trusted_proxy_ips_set)
-    ip_limiter: SlidingWindowRateLimiter = request.app.state.auth_login_ip_rate_limiter
-    acct_limiter: SlidingWindowRateLimiter = request.app.state.auth_login_account_rate_limiter
-    ip_limiter.check_or_raise(f"login:ip:{client_ip}")
-    acct_limiter.check_or_raise(f"login:acct:{normalize_email(payload.email)}")
+    ip_limiter: AsyncRateLimiter = request.app.state.auth_login_ip_rate_limiter
+    acct_limiter: AsyncRateLimiter = request.app.state.auth_login_account_rate_limiter
+    await ip_limiter.check_or_raise_async(f"login:ip:{client_ip}")
+    await acct_limiter.check_or_raise_async(f"login:acct:{normalize_email(payload.email)}")
 
     user, token, expires_in = await login_user(session, payload, settings)
     return AuthTokenResponse(
