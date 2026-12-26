@@ -394,9 +394,109 @@ async def test_anthropic_provider_groups_tool_results_and_handles_usage() -> Non
         assert all(block["type"] == "tool_result" for block in last_msg["content"])
 
 
+async def test_gemini_provider_preserves_thought_signature_across_multi_turn_tool_calls() -> None:
+    """GeminiProvider captures `thought` signatures and re-emits them before `function_call` steps."""
+    declarations = _live_mcp_tool_declarations()
+    responses = [
+        SimpleNamespace(
+            status="requires_action",
+            output_text=None,
+            steps=[
+                SimpleNamespace(type="thought", signature="sig_turn_1"),
+                SimpleNamespace(
+                    type="function_call",
+                    id="fc_a",
+                    name="search_restaurants",
+                    arguments={"city": "Bengaluru"},
+                ),
+                SimpleNamespace(
+                    type="function_call",
+                    id="fc_b",
+                    name="view_cart",
+                    arguments={},
+                ),
+            ],
+            usage=SimpleNamespace(total_input_tokens=100, total_output_tokens=20),
+        ),
+        SimpleNamespace(
+            status="requires_action",
+            output_text=None,
+            steps=[
+                SimpleNamespace(type="thought", signature="sig_turn_2"),
+                SimpleNamespace(
+                    type="function_call",
+                    id="fc_c",
+                    name="get_menu",
+                    arguments={"restaurant_id": "R085"},
+                ),
+            ],
+            usage=SimpleNamespace(total_input_tokens=250, total_output_tokens=18),
+        ),
+        SimpleNamespace(
+            status="completed",
+            output_text="Found Sweet Corner 85 menu.",
+            steps=[
+                SimpleNamespace(
+                    type="model_output",
+                    content=[SimpleNamespace(type="text", text="Found Sweet Corner 85 menu.")],
+                )
+            ],
+            usage=SimpleNamespace(total_input_tokens=400, total_output_tokens=12),
+        ),
+    ]
+
+    async def _handler(_kwargs: dict[str, Any]) -> Any:
+        return responses.pop(0)
+
+    client, resource = _fake_gemini_client(_handler)
+    provider = GeminiProvider(api_key="test-key", model="gemini-3.5-flash-lite", client=client)
+
+    history: list[LLMMessage] = [LLMMessage(role="user", content="Find spicy veg food")]
+
+    r1 = await provider.generate(system_instruction="sys", messages=history, tools=declarations)
+    assert len(r1.tool_calls) == 2
+    assert r1.tool_calls[0].thought_signature == "sig_turn_1"
+    assert r1.tool_calls[1].thought_signature == "sig_turn_1"
+
+    history.extend(
+        [
+            LLMMessage(role="assistant", tool_calls=r1.tool_calls),
+            LLMMessage(role="tool", tool_call_id="fc_a", tool_name="search_restaurants", content="{}"),
+            LLMMessage(role="tool", tool_call_id="fc_b", tool_name="view_cart", content="{}"),
+        ]
+    )
+    r2 = await provider.generate(system_instruction="sys", messages=history, tools=declarations)
+    assert len(r2.tool_calls) == 1
+    assert r2.tool_calls[0].thought_signature == "sig_turn_2"
+
+    sent_turn_2 = resource.calls[1]["input"]
+    assert [s["type"] for s in sent_turn_2] == [
+        "user_input",
+        "thought",
+        "function_call",
+        "function_call",
+        "function_result",
+        "function_result",
+    ]
+    assert sent_turn_2[1]["signature"] == "sig_turn_1"
+
+    history.extend(
+        [
+            LLMMessage(role="assistant", tool_calls=r2.tool_calls),
+            LLMMessage(role="tool", tool_call_id="fc_c", tool_name="get_menu", content="{}"),
+        ]
+    )
+    r3 = await provider.generate(system_instruction="sys", messages=history, tools=declarations)
+    assert r3.text == "Found Sweet Corner 85 menu."
+
+    sent_turn_3 = resource.calls[2]["input"]
+    thought_steps = [s for s in sent_turn_3 if s["type"] == "thought"]
+    assert [s["signature"] for s in thought_steps] == ["sig_turn_1", "sig_turn_2"]
+
+
 async def test_mock_provider_and_factory_configuration() -> None:
     """Factory defaults to Gemini (`gemini-helium`) and supports OpenAI/Anthropic/Mock."""
-    default_provider = create_llm_provider(Settings())
+    default_provider = create_llm_provider(Settings(_env_file=None))
     assert isinstance(default_provider, GeminiProvider)
     assert default_provider.model_name == "gemini-helium"
 

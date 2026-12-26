@@ -18,6 +18,21 @@
       "verified": true,
       "notes": "Paid Tier, Standard, per 1M tokens in USD, copied from the official Gemini Helium model page (Pricing section). The Free tier is free of charge; this table reports paid-tier list price for cost estimation. Output price includes thinking tokens; the Interactions API reports thinking tokens separately (usage.total_thought_tokens) and the production adapter currently records usage.total_output_tokens only, so Gemini cost estimates are a LOWER BOUND when thinking tokens are billed but not included in total_output_tokens. Cached-token pricing is not applied because cached-token counts are not captured by the provider adapter."
     },
+    "gemini:gemini-3.5-flash-lite": {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "tier": "paid_standard",
+      "currency": "USD",
+      "input_usd_per_1m": 0.3,
+      "output_usd_per_1m": 2.5,
+      "cached_input_usd_per_1m": 0.03,
+      "output_includes_thinking_tokens": true,
+      "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "effective_date": "2026-12",
+      "verification_date": "2026-12-26",
+      "verified": true,
+      "notes": "Paid Tier, Standard, per 1M tokens in USD ($0.30 input, $2.50 output, $0.03 cached input) from https://ai.google.dev/gemini-api/docs/pricing. Output price includes thinking tokens; cached-token pricing is not applied because cached-token counts are not separately captured by the provider adapter."
+    },
     "openai:gpt-4o-mini": {
       "provider": "openai",
       "model": "gpt-4o-mini",

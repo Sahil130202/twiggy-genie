@@ -7,7 +7,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from eval.metrics import IntentOutcome, aggregate_metrics, compute_cost, percentile
+from eval.metrics import IntentOutcome, aggregate_metrics, compute_cost, load_pricing, percentile
 
 TEST_PRICING = {
     "currency": "USD",
@@ -134,3 +134,27 @@ def test_aggregate_metrics_reports_unavailable_cost_for_mock_runs() -> None:
     assert m["estimated_llm_cost"]["status"] == "unavailable"
     assert m["estimated_llm_cost"]["total_usd"] is None
     assert m["llm_usage"]["input_tokens_total"] is None
+
+
+def test_compute_cost_gemini_3_5_flash_lite_from_model_pricing_json() -> None:
+    """Verify gemini:gemini-3.5-flash-lite pricing entry and exact cost calculation."""
+    pricing = load_pricing()
+    entry = pricing["models"]["gemini:gemini-3.5-flash-lite"]
+    assert entry["provider"] == "gemini"
+    assert entry["model"] == "gemini-3.5-flash-lite"
+    assert entry["input_usd_per_1m"] == 0.3
+    assert entry["output_usd_per_1m"] == 2.5
+    assert entry["cached_input_usd_per_1m"] == 0.03
+    assert entry["pricing_source"] == "https://ai.google.dev/gemini-api/docs/pricing"
+    assert entry["verified"] is True
+
+    # 1,000,000 input ($0.30) + 1,000,000 output ($2.50) = $2.80
+    exact_1m = compute_cost("gemini", "gemini-3.5-flash-lite", 1_000_000, 1_000_000, pricing)
+    assert exact_1m["status"] == "available"
+    assert exact_1m["usd"] == 2.8
+
+    # Smoke-test token counts: 30,532 input ($0.0091596) + 513 output ($0.0012825) = $0.0104421
+    smoke = compute_cost("gemini", "gemini-3.5-flash-lite", 30_532, 513, pricing)
+    assert smoke["status"] == "available"
+    assert smoke["usd"] == 0.0104421
+    assert smoke["pricing_source"] == "https://ai.google.dev/gemini-api/docs/pricing"
