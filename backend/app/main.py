@@ -45,8 +45,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if settings.environment.lower() == "production":
+        if settings.is_production:
             require_jwt_secret(settings)
+            if settings.jwt_algorithm != "HS256":
+                raise RuntimeError("Unsupported JWT_ALGORITHM configured in production.")
         engine = build_async_engine(settings)
         app.state.settings = settings
         app.state.engine = engine

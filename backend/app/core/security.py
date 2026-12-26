@@ -20,7 +20,43 @@ from app.models.user import User
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
 MIN_JWT_SECRET_LENGTH = 32
-_KNOWN_INSECURE_PREFIXES = ("change-me", "secret", "password", "test-secret-weak")
+_MIN_PRODUCTION_SECRET_UNIQUE_CHARS = 8
+_KNOWN_COMMITTED_SECRETS: frozenset[str] = frozenset(
+    {
+        "dev-only-jwt-signing-secret-replace-before-production-32b",
+        "m6-evaluation-harness-only-jwt-secret-key-not-for-production-0001",
+        "unit-and-integration-test-only-jwt-secret-key-64-bytes-long-0001",
+    }
+)
+_KNOWN_INSECURE_PREFIXES: tuple[str, ...] = (
+    "change-me",
+    "changeme",
+    "secret",
+    "password",
+    "test-secret",
+    "dev-only",
+    "dev-",
+    "development",
+    "local-",
+    "example",
+    "placeholder",
+    "default-",
+    "insecure",
+    "dummy",
+    "sample",
+)
+_KNOWN_INSECURE_SUBSTRINGS: tuple[str, ...] = (
+    "dev-only",
+    "replace-before-production",
+    "replace-in-production",
+    "not-for-production",
+    "change-me",
+    "changeme",
+    "placeholder",
+    "twiggy_dev",
+    "test-only",
+    "example-secret",
+)
 
 _password_hasher = PasswordHasher(type=Type.ID)
 # Precomputed Argon2id dummy hash used for constant-time login rejection when user not found.
@@ -89,17 +125,30 @@ def verify_dummy_password(password: str) -> None:
 
 
 def require_jwt_secret(settings: Settings) -> str:
-    """Validate and return configured JWT signing secret (never falls back to hardcoded secret)."""
+    """Validate and return configured JWT signing secret (never falls back to hardcoded secret).
+
+    In production (`ENVIRONMENT=production` / `prod`), additionally rejects:
+    - Any known committed development/test/evaluation secrets.
+    - Development/placeholder prefixes or substrings (including `dev-only` and
+      `replace-before-production`).
+    - Trivially low-entropy repeated-character secrets (< 8 unique characters).
+    """
     secret = settings.jwt_secret
-    if not secret or len(secret) < MIN_JWT_SECRET_LENGTH:
+    if not secret or len(secret.strip()) < MIN_JWT_SECRET_LENGTH:
         raise AppError(
             code="SERVER_MISCONFIGURED",
             message="Authentication service is not properly configured.",
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    if settings.environment.lower() == "production":
-        lowered = secret.lower()
-        if any(lowered.startswith(prefix) for prefix in _KNOWN_INSECURE_PREFIXES):
+    if settings.is_production:
+        stripped = secret.strip()
+        lowered = stripped.lower()
+        if (
+            lowered in _KNOWN_COMMITTED_SECRETS
+            or any(lowered.startswith(prefix) for prefix in _KNOWN_INSECURE_PREFIXES)
+            or any(marker in lowered for marker in _KNOWN_INSECURE_SUBSTRINGS)
+            or len(set(stripped)) < _MIN_PRODUCTION_SECRET_UNIQUE_CHARS
+        ):
             raise AppError(
                 code="SERVER_MISCONFIGURED",
                 message="Authentication service is not properly configured.",

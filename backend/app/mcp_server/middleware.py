@@ -1,37 +1,44 @@
 """ASGI security middleware protecting `/mcp` before Streamable HTTP dispatch.
 
 Enforces on EVERY HTTP request to `/mcp`:
-1. Trusted-proxy-aware client IP extraction & per-IP sliding-window rate limit (429).
-2. Mandatory `Authorization: Bearer <token>` HS256 JWT verification AND live
+1. Mandatory `Authorization: Bearer <token>` HS256 JWT verification AND live
    PostgreSQL `User` existence check (401) using M1 `extract_bearer_token` +
-   `resolve_authenticated_user`. Accepts both login JWTs and `/api/eval/token` JWTs.
-3. Per-user sliding-window rate limit (429).
-4. Strict bounded 64 KB (`mcp_max_body_bytes`) body-size enforcement (413) on both
+   `decode_and_verify_token` + live `User` query. Accepts both login JWTs and
+   `/api/eval/token` JWTs.
+2. Isolated rate limiting (F-06):
+   - Authenticated requests are rate-limited strictly by authenticated `user_id`
+     (`mcp:user:{user.id}`), so multiple users sharing a loopback ASGI bridge
+     (`127.0.0.1`) or corporate NAT never starve each other's quota.
+   - Missing, malformed, expired, invalid-signature, or deleted-user requests are
+     rate-limited by trusted-proxy-aware client IP (`mcp:unauth:ip:{client_ip}`),
+     returning `429` once threshold is exceeded and `401` otherwise.
+3. Strict bounded 64 KB (`mcp_max_body_bytes`) body-size enforcement (413) on both
    `Content-Length` and chunked/streaming bodies without unbounded buffering.
-5. Strict JSON parsing on non-empty POST bodies rejecting malformed JSON and
+4. Strict JSON parsing on non-empty POST bodies rejecting malformed JSON and
    non-standard `NaN`/`Infinity`/`-Infinity` constants (400).
-6. Isolated request-scoped `ContextVar` binding with guaranteed `finally` reset.
+5. Isolated request-scoped `ContextVar` binding with guaranteed `finally` reset.
 """
 
 import json
 import logging
 from typing import Any
+import uuid
 
 from fastapi import FastAPI, status
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from sqlalchemy import select
 from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
-import uuid
 
 from app.core.errors import AppError
-from app.core.security import extract_bearer_token, resolve_authenticated_user
+from app.core.security import decode_and_verify_token, extract_bearer_token
 from app.mcp_server.context import (
     MCPRequestContext,
     reset_mcp_context,
     set_mcp_context,
 )
 from app.models.conversation import Conversation
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -116,35 +123,29 @@ class MCPSecurityASGIApp:
         settings = self._app.state.settings
         session_factory = self._app.state.session_factory
         rate_limiter = self._app.state.mcp_rate_limiter
-
-        # 1. Per-IP rate limit (trusted-proxy aware).
         client_ip = _get_client_ip_from_scope(scope, settings.trusted_proxy_ips_set)
-        try:
-            rate_limiter.check_or_raise(f"mcp:ip:{client_ip}")
-        except AppError as exc:
-            await _send_json_error(
-                scope,
-                receive,
-                send,
-                status_code=exc.status_code,
-                code=exc.code,
-                message=exc.message,
-                details=exc.details,
-                headers=exc.headers,
-            )
-            return
 
-        # 2. Mandatory Bearer JWT authentication + live PostgreSQL user verification.
+        # 1. Cryptographic Bearer JWT verification first (zero DB hit for invalid tokens).
         auth_header = _get_header(scope, b"authorization")
         try:
             bearer_token = extract_bearer_token(auth_header)
-            async with session_factory() as auth_session:
-                user = await resolve_authenticated_user(
-                    bearer_token,
-                    auth_session,
-                    settings,
-                )
+            claims = decode_and_verify_token(bearer_token, settings)
         except AppError as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                try:
+                    rate_limiter.check_or_raise(f"mcp:unauth:ip:{client_ip}")
+                except AppError as rl_exc:
+                    await _send_json_error(
+                        scope,
+                        receive,
+                        send,
+                        status_code=rl_exc.status_code,
+                        code=rl_exc.code,
+                        message=rl_exc.message,
+                        details=rl_exc.details,
+                        headers=rl_exc.headers,
+                    )
+                    return
             await _send_json_error(
                 scope,
                 receive,
@@ -157,9 +158,44 @@ class MCPSecurityASGIApp:
             )
             return
 
-        # 3. Per-user rate limit.
+        # 2. Live PostgreSQL User existence check (rejects deleted/nonexistent accounts).
+        async with session_factory() as auth_session:
+            user_id = (
+                await auth_session.execute(
+                    select(User.id).where(User.id == claims.user_id)
+                )
+            ).scalar_one_or_none()
+            await auth_session.rollback()
+
+        if user_id is None:
+            try:
+                rate_limiter.check_or_raise(f"mcp:unauth:ip:{client_ip}")
+            except AppError as rl_exc:
+                await _send_json_error(
+                    scope,
+                    receive,
+                    send,
+                    status_code=rl_exc.status_code,
+                    code=rl_exc.code,
+                    message=rl_exc.message,
+                    details=rl_exc.details,
+                    headers=rl_exc.headers,
+                )
+                return
+            await _send_json_error(
+                scope,
+                receive,
+                send,
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="UNAUTHORIZED",
+                message="Invalid or expired authentication token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            return
+
+        # 3. Primary per-user rate limit (isolated by authenticated user_id; never shared by IP).
         try:
-            rate_limiter.check_or_raise(f"mcp:user:{user.id}")
+            rate_limiter.check_or_raise(f"mcp:user:{user_id}")
         except AppError as exc:
             await _send_json_error(
                 scope,
@@ -290,15 +326,16 @@ class MCPSecurityASGIApp:
                         await conv_session.execute(
                             select(Conversation.id).where(
                                 Conversation.id == candidate_cid,
-                                Conversation.user_id == user.id,
+                                Conversation.user_id == user_id,
                             )
                         )
                     ).scalar_one_or_none()
+                    await conv_session.rollback()
                     verified_conversation_id = owned_cid
 
         # 7. Bind request-scoped ContextVar and guarantee reset in finally.
         ctx = MCPRequestContext(
-            user_id=user.id,
+            user_id=user_id,
             session_factory=session_factory,
             settings=settings,
             clock=getattr(self._app.state, "clock", None),

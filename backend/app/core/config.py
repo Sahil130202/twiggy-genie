@@ -2,9 +2,15 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"production", "prod"})
+_EVAL_DEFAULT_ENABLED_ENVIRONMENTS: frozenset[str] = frozenset(
+    {"development", "dev", "test", "evaluation", "eval"}
+)
 
 
 def _default_dataset_dir() -> str:
@@ -53,8 +59,10 @@ class Settings(BaseSettings):
     jwt_issuer: str = Field(default="twiggy-genie")
     jwt_access_token_ttl_minutes: int = Field(default=60, ge=1, le=1440)
 
-    # Mandatory evaluator token endpoint controls
-    enable_eval_token_endpoint: bool = Field(default=True)
+    # Mandatory evaluator token endpoint controls (fail-closed in production)
+    enable_eval_token_endpoint: bool | None = Field(default=None)
+    allow_eval_token_in_production: bool = Field(default=False)
+    eval_token_header_secret: str = Field(default="")
     eval_token_ttl_minutes: int = Field(default=120, ge=1, le=120)
     eval_token_rate_limit_requests: int = Field(default=120, ge=1, le=10000)
     eval_token_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
@@ -85,6 +93,41 @@ class Settings(BaseSettings):
     anthropic_model: str = Field(default="claude-3-5-haiku-latest")
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     agent_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+
+    @field_validator("enable_eval_token_endpoint", mode="before")
+    @classmethod
+    def _empty_eval_flag_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @property
+    def normalized_environment(self) -> str:
+        return self.environment.strip().lower()
+
+    @property
+    def is_production(self) -> bool:
+        return self.normalized_environment in _PRODUCTION_ENVIRONMENTS
+
+    @property
+    def eval_token_endpoint_enabled(self) -> bool:
+        """Fail-closed gate for POST /api/eval/token.
+
+        - In `production`/`prod`: disabled by default even if ENABLE_EVAL_TOKEN_ENDPOINT=true
+          was copied from a dev template; requires explicit dual opt-in
+          (`ENABLE_EVAL_TOKEN_ENDPOINT=true` AND `ALLOW_EVAL_TOKEN_IN_PRODUCTION=true`).
+        - In `evaluation`/`eval`/`development`/`dev`/`test`: enabled by default unless
+          explicitly disabled with `ENABLE_EVAL_TOKEN_ENDPOINT=false`.
+        - In any other environment (e.g., staging): disabled unless explicitly set true.
+        """
+        if self.is_production:
+            return bool(
+                self.enable_eval_token_endpoint is True
+                and self.allow_eval_token_in_production
+            )
+        if self.enable_eval_token_endpoint is not None:
+            return self.enable_eval_token_endpoint
+        return self.normalized_environment in _EVAL_DEFAULT_ENABLED_ENVIRONMENTS
 
     @property
     def cors_origins_list(self) -> list[str]:

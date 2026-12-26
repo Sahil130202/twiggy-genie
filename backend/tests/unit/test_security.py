@@ -164,14 +164,42 @@ def test_jwt_secret_rejects_empty_short_and_production_placeholders() -> None:
         require_jwt_secret(_settings(jwt_secret="too-short"))
     assert exc_short.value.status_code == 500
 
-    with pytest.raises(AppError) as exc_prod:
+    # All known placeholders, dev-only strings, committed secrets, and low-entropy strings
+    # must be rejected in production ("production" and "prod").
+    bad_prod_secrets = [
+        "change-me-to-a-long-random-secret-at-least-32-chars",
+        "dev-only-jwt-signing-secret-replace-before-production-32b",
+        "m6-evaluation-harness-only-jwt-secret-key-not-for-production-0001",
+        "unit-and-integration-test-only-jwt-secret-key-64-bytes-long-0001",
+        "my-app-replace-before-production-key-9876543210",
+        "local-super-secret-value-for-testing-1234567890",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0123012301230123012301230123012301230123",
+    ]
+    for env_name in ("production", "prod", " Production "):
+        for bad_secret in bad_prod_secrets:
+            with pytest.raises(AppError) as exc_prod:
+                require_jwt_secret(
+                    _settings(environment=env_name, jwt_secret=bad_secret)
+                )
+            assert exc_prod.value.status_code == 500
+            assert exc_prod.value.code == "SERVER_MISCONFIGURED"
+
+    # Explicit development environment still accepts the documented dev placeholder.
+    dev_secret = "dev-only-jwt-signing-secret-replace-before-production-32b"
+    assert (
+        require_jwt_secret(_settings(environment="development", jwt_secret=dev_secret))
+        == dev_secret
+    )
+
+    # Production accepts a genuinely high-entropy generated secret.
+    strong_prod_secret = "f3a9d71b4e82c05691a4f7e2b3d8c6a109e5427f8c3a6b1d9e0f2a4c7b8e1d35"
+    assert (
         require_jwt_secret(
-            _settings(
-                environment="production",
-                jwt_secret="change-me-to-a-long-random-secret-at-least-32-chars",
-            )
+            _settings(environment="production", jwt_secret=strong_prod_secret)
         )
-    assert exc_prod.value.status_code == 500
+        == strong_prod_secret
+    )
 
 
 def test_eval_token_ttl_hard_max_120_minutes() -> None:

@@ -11,9 +11,9 @@ from sqlalchemy import select
 from app.agent.orchestrator import GenieOrchestrator
 from app.agent.providers.base import LLMProvider, LLMProviderError
 from app.agent.providers.factory import create_llm_provider
-from app.api.deps import CurrentUserDep, DbSessionDep, SettingsDep
+from app.api.deps import SettingsDep
 from app.core.errors import AppError
-from app.core.security import extract_bearer_token
+from app.core.security import extract_bearer_token, resolve_authenticated_user
 from app.models.conversation import Conversation
 from app.schemas.chat import ChatStreamRequest
 
@@ -32,37 +32,51 @@ def _resolve_llm_provider(request: Request) -> LLMProvider:
 async def stream_chat(
     payload: ChatStreamRequest,
     request: Request,
-    current_user: CurrentUserDep,
-    session: DbSessionDep,
     settings: SettingsDep,
 ) -> StreamingResponse:
-    """Stream Genie's MCP-backed natural-language response as Server-Sent Events."""
+    """Stream Genie's MCP-backed natural-language response as Server-Sent Events.
+
+    Authenticates the caller and resolves/creates the owned conversation inside a
+    short-lived DB session that is closed BEFORE `StreamingResponse` starts so
+    active SSE streams never hold pooled connections or leave idle-in-transaction
+    sessions open while waiting on LLM/MCP I/O (F-18).
+    """
     bearer_token = extract_bearer_token(request.headers.get("authorization"))
 
-    # Resolve or create the owned conversation BEFORE starting the SSE stream so
-    # cross-user or missing conversation IDs cleanly return HTTP 404 JSON.
+    # Resolve live user + owned conversation in a bounded DB session that exits
+    # completely before StreamingResponse begins.
+    user_id: uuid.UUID
     conversation_id: uuid.UUID
-    if payload.conversation_id is not None:
-        conv = (
-            await session.execute(
-                select(Conversation).where(
-                    Conversation.id == payload.conversation_id,
-                    Conversation.user_id == current_user.id,
+    session_factory = request.app.state.session_factory
+    async with session_factory() as session:
+        user = await resolve_authenticated_user(bearer_token, session, settings)
+        user_id = user.id
+
+        if payload.conversation_id is not None:
+            conv_id = (
+                await session.execute(
+                    select(Conversation.id).where(
+                        Conversation.id == payload.conversation_id,
+                        Conversation.user_id == user_id,
+                    )
                 )
-            )
-        ).scalar_one_or_none()
-        if conv is None:
-            raise AppError(
-                code="RESOURCE_NOT_FOUND",
-                message="Conversation not found.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
-        conversation_id = conv.id
-    else:
-        new_conv = Conversation(user_id=current_user.id)
-        session.add(new_conv)
-        await session.commit()
-        conversation_id = new_conv.id
+            ).scalar_one_or_none()
+            # Explicitly end the read-only transaction before closing the session.
+            await session.rollback()
+            if conv_id is None:
+                raise AppError(
+                    code="RESOURCE_NOT_FOUND",
+                    message="Conversation not found.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            conversation_id = conv_id
+        else:
+            new_conv = Conversation(user_id=user_id)
+            session.add(new_conv)
+            await session.commit()
+            conversation_id = new_conv.id
+
+    user_message = payload.message
 
     try:
         provider = _resolve_llm_provider(request)
@@ -75,17 +89,17 @@ async def stream_chat(
     orchestrator = GenieOrchestrator(
         fastapi_app=request.app,
         settings=settings,
-        session_factory=request.app.state.session_factory,
+        session_factory=session_factory,
         provider=provider,
     )
 
     async def _event_stream() -> AsyncIterator[str]:
         try:
             async for sse_event in orchestrator.stream_turn(
-                user_id=current_user.id,
+                user_id=user_id,
                 bearer_token=bearer_token,
                 conversation_id=conversation_id,
-                user_message=payload.message,
+                user_message=user_message,
             ):
                 if await request.is_disconnected():
                     break

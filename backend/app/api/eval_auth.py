@@ -1,4 +1,6 @@
-"""Mandatory unauthenticated evaluator token provisioning endpoint."""
+"""Mandatory evaluator token provisioning endpoint (fail-closed in production)."""
+
+import hmac
 
 from fastapi import APIRouter, Request, status
 
@@ -24,11 +26,12 @@ async def create_eval_token_endpoint(
 ) -> EvalTokenResponse:
     """Provision a fresh isolated eval user and return a signed Bearer token.
 
-    Intentionally unauthenticated per hackathon evaluator contract; guarded by
-    explicit feature flag, bounded TTL (<= 120m), strict extra="forbid" schema,
-    and per-IP rate limiting that ignores untrusted X-Forwarded-For headers.
+    Preserves the exact unauthenticated hackathon evaluator contract in
+    `evaluation`/`development`/`test` environments while failing closed in normal
+    `production` mode unless explicitly opted in. Optionally enforces
+    `X-Eval-Token-Secret` ONLY when `EVAL_TOKEN_HEADER_SECRET` is explicitly set.
     """
-    if not settings.enable_eval_token_endpoint:
+    if not settings.eval_token_endpoint_enabled:
         raise AppError(
             code="ENDPOINT_DISABLED",
             message="The evaluator token endpoint is disabled.",
@@ -38,6 +41,18 @@ async def create_eval_token_endpoint(
     rate_limiter: SlidingWindowRateLimiter = request.app.state.eval_rate_limiter
     client_ip = get_client_ip(request, settings.trusted_proxy_ips_set)
     rate_limiter.check_or_raise(client_ip)
+
+    configured_secret = settings.eval_token_header_secret.strip()
+    if configured_secret:
+        provided_secret = (request.headers.get("x-eval-token-secret") or "").strip()
+        if not provided_secret or not hmac.compare_digest(
+            provided_secret, configured_secret
+        ):
+            raise AppError(
+                code="FORBIDDEN",
+                message="Invalid or missing evaluator authorization header.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
 
     token = await provision_eval_user_token(session, payload, settings)
     return EvalTokenResponse(token=token)
