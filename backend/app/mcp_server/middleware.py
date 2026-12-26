@@ -38,7 +38,7 @@ from app.mcp_server.context import (
     set_mcp_context,
 )
 from app.models.conversation import Conversation
-from app.models.user import User
+from app.models.user import RevokedToken, User
 
 logger = logging.getLogger(__name__)
 
@@ -158,11 +158,13 @@ class MCPSecurityASGIApp:
             )
             return
 
-        # 2. Live PostgreSQL User existence check (rejects deleted/nonexistent accounts).
+        # 2. Live PostgreSQL User existence & non-revocation check (rejects deleted users & logged-out tokens).
         async with session_factory() as auth_session:
             user_id = (
                 await auth_session.execute(
-                    select(User.id).where(User.id == claims.user_id)
+                    select(User.id)
+                    .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
+                    .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
                 )
             ).scalar_one_or_none()
             await auth_session.rollback()

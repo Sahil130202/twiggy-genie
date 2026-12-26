@@ -98,3 +98,9 @@ class AuthTokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     expires_in: int
     user: UserResponse
+
+
+class LogoutResponse(BaseModel):
+    """Response returned after server-side JWT revocation."""
+
+    logged_out: bool = True

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request, status
 from app.api.deps import DbSessionDep, SettingsDep
 from app.core.errors import AppError
 from app.core.rate_limit import SlidingWindowRateLimiter, get_client_ip
+from app.core.security import require_eval_token_header_secret
 from app.schemas.eval_auth import EvalTokenRequest, EvalTokenResponse
 from app.services.eval_auth_service import provision_eval_user_token
 
@@ -42,7 +43,11 @@ async def create_eval_token_endpoint(
     client_ip = get_client_ip(request, settings.trusted_proxy_ips_set)
     rate_limiter.check_or_raise(client_ip)
 
-    configured_secret = settings.eval_token_header_secret.strip()
+    if settings.is_production:
+        configured_secret = require_eval_token_header_secret(settings)
+    else:
+        configured_secret = settings.eval_token_header_secret.strip()
+
     if configured_secret:
         provided_secret = (request.headers.get("x-eval-token-secret") or "").strip()
         if not provided_secret or not hmac.compare_digest(

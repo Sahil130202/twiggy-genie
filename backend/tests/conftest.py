@@ -87,7 +87,7 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
         await conn.execute(
             text(
                 "TRUNCATE TABLE "
-                "tool_audit_logs, conversation_messages, conversations, "
+                "revoked_tokens, tool_audit_logs, conversation_messages, conversations, "
                 "order_status_events, order_items, orders, order_confirmations, "
                 "cart_items, carts, dishes, restaurants, user_addresses, users "
                 "RESTART IDENTITY CASCADE"

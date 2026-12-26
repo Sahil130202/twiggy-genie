@@ -13,7 +13,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import Settings, get_settings
 from app.core.constants import partition_allergens
 from app.core.db import build_session_factory
-from app.core.security import generate_unusable_password_hash, mint_access_token
+from app.core.security import generate_unusable_password_hash_async, mint_access_token
 from app.models.user import User
 from app.schemas.eval_auth import EvalTokenRequest
 from app.services.profile_service import build_city_centroid_address
@@ -29,11 +29,12 @@ async def provision_eval_user_token(
     """Create a brand-new isolated eval user with city-centroid address and return JWT."""
     user_id = uuid.uuid4()
     supported_allergens, unsupported_allergens = partition_allergens(payload.allergens)
+    password_hash = await generate_unusable_password_hash_async()
 
     user = User(
         id=user_id,
         email=f"eval+{user_id}@eval.twiggy.local",
-        password_hash=generate_unusable_password_hash(),
+        password_hash=password_hash,
         full_name=f"Eval User {str(user_id)[:8]}",
         diet=payload.diet,
         allergens=supported_allergens,

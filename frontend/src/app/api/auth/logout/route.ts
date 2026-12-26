@@ -1,10 +1,30 @@
+import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
-import { clearSessionCookie, verifySameOrigin } from "@/lib/bff";
+import {
+  clearSessionCookie,
+  getBackendBaseUrl,
+  getUpstreamTimeoutMs,
+  SESSION_COOKIE_NAME,
+  verifySameOrigin,
+} from "@/lib/bff";
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   const csrfErr = verifySameOrigin(request);
   if (csrfErr) return csrfErr;
+
+  const cookieStore = await cookies();
+  const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+
+  if (token) {
+    // Best-effort server-side JWT revocation (F-08); always clear cookie afterwards.
+    await fetch(`${getBackendBaseUrl()}/api/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(getUpstreamTimeoutMs()),
+    }).catch(() => {});
+  }
 
   await clearSessionCookie(request);
   return NextResponse.json({ logged_out: true }, { status: 200 });

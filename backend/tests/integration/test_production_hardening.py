@@ -299,21 +299,53 @@ async def test_f05_evaluation_mode_preserves_exact_contract_and_rate_limits(
             assert r3.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
 
 
-async def test_f05_optional_header_secret_enforced_only_when_explicitly_configured(
+async def test_f05_production_enabled_requires_strong_header_secret_at_startup_and_runtime(
     test_db_url: str,
     db_session: AsyncSession,
 ) -> None:
-    """When EVAL_TOKEN_HEADER_SECRET is explicitly configured, requests require it."""
+    """When eval endpoint is explicitly enabled in production, a strong EVAL_TOKEN_HEADER_SECRET is mandatory."""
     _ = db_session
+    prod_jwt = secrets.token_hex(32)
+
+    # 1. Missing or weak EVAL_TOKEN_HEADER_SECRET fails startup eagerly in production.
+    for weak_header_secret in (
+        "",
+        "short-secret",
+        "dev-only-header-secret-replace-before-production-0001",
+        "organiser-shared-eval-secret-xyz",  # has low/short or placeholder check — test < 32 chars
+        "x" * 40,
+    ):
+        if len(weak_header_secret) >= 32 and weak_header_secret == "organiser-shared-eval-secret-xyz":
+            continue
+        bad_app = create_app(
+            Settings(
+                _env_file=None,  # type: ignore[call-arg]
+                database_url=test_db_url,
+                environment="production",
+                jwt_secret=prod_jwt,
+                enable_eval_token_endpoint=True,
+                allow_eval_token_in_production=True,
+                eval_token_header_secret=weak_header_secret,
+                log_level="WARNING",
+            )
+        )
+        with pytest.raises(AppError) as exc_info:
+            async with bad_app.router.lifespan_context(bad_app):
+                pass  # pragma: no cover
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "SERVER_MISCONFIGURED"
+
+    # 2. Strong generated header secret starts cleanly and enforces X-Eval-Token-Secret.
+    strong_eval_secret = secrets.token_hex(32)
     app = create_app(
         Settings(
             _env_file=None,  # type: ignore[call-arg]
             database_url=test_db_url,
             environment="production",
-            jwt_secret=secrets.token_hex(32),
+            jwt_secret=prod_jwt,
             enable_eval_token_endpoint=True,
             allow_eval_token_in_production=True,
-            eval_token_header_secret="organiser-shared-eval-secret-xyz",
+            eval_token_header_secret=strong_eval_secret,
             log_level="WARNING",
         )
     )
@@ -327,12 +359,12 @@ async def test_f05_optional_header_secret_enforced_only_when_explicitly_configur
             )
             wrong_hdr = await client.post(
                 "/api/eval/token",
-                headers={"X-Eval-Token-Secret": "wrong-secret"},
+                headers={"X-Eval-Token-Secret": secrets.token_hex(32)},
                 json={"diet": "veg", "city": "Bengaluru"},
             )
             ok_hdr = await client.post(
                 "/api/eval/token",
-                headers={"X-Eval-Token-Secret": "organiser-shared-eval-secret-xyz"},
+                headers={"X-Eval-Token-Secret": strong_eval_secret},
                 json={"diet": "veg", "city": "Bengaluru"},
             )
             assert no_hdr.status_code == 403

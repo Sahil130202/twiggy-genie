@@ -9,10 +9,10 @@ from app.core.config import Settings
 from app.core.constants import normalize_email, partition_allergens
 from app.core.errors import AppError
 from app.core.security import (
-    hash_password,
+    hash_password_async,
     mint_access_token,
-    verify_dummy_password,
-    verify_password,
+    verify_dummy_password_async,
+    verify_password_async,
 )
 from app.models.user import User
 from app.schemas.auth import LoginRequest, RegisterRequest
@@ -27,10 +27,11 @@ async def register_user(
     """Register a new user, create a default city-centroid address, and mint a JWT."""
     email = normalize_email(str(payload.email))
     supported_allergens, unsupported_allergens = partition_allergens(payload.allergens)
+    password_hash = await hash_password_async(payload.password)
 
     user = User(
         email=email,
-        password_hash=hash_password(payload.password),
+        password_hash=password_hash,
         full_name=payload.full_name,
         diet=payload.diet,
         allergens=supported_allergens,
@@ -71,14 +72,19 @@ async def login_user(
     ).scalar_one_or_none()
 
     if user is None:
-        verify_dummy_password(payload.password)
+        await verify_dummy_password_async(payload.password)
         raise AppError(
             code="INVALID_CREDENTIALS",
             message="Invalid email or password.",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
 
-    if user.is_eval_user or not verify_password(payload.password, user.password_hash):
+    password_ok = (
+        False
+        if user.is_eval_user
+        else await verify_password_async(payload.password, user.password_hash)
+    )
+    if not password_ok:
         raise AppError(
             code="INVALID_CREDENTIALS",
             message="Invalid email or password.",

@@ -1,6 +1,16 @@
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
+import {
+  DEFAULT_CHAT_MAX_BODY_BYTES,
+  DEFAULT_JSON_MAX_BODY_BYTES,
+  DEFAULT_SSE_TIMEOUT_MS,
+  DEFAULT_UPSTREAM_TIMEOUT_MS,
+  evaluateSameOrigin,
+  parsePositiveInt,
+  resolveSecureCookieFlag,
+} from "./bffSecurity";
+
 export const SESSION_COOKIE_NAME = "twiggy_access_token";
 
 export function getBackendBaseUrl(): string {
@@ -11,36 +21,121 @@ export function getBackendBaseUrl(): string {
   ).replace(/\/+$/, "");
 }
 
+export function getMaxJsonBodyBytes(): number {
+  return parsePositiveInt(process.env.BFF_MAX_BODY_BYTES, DEFAULT_JSON_MAX_BODY_BYTES);
+}
+
+export function getMaxChatBodyBytes(): number {
+  return parsePositiveInt(
+    process.env.BFF_CHAT_MAX_BODY_BYTES,
+    DEFAULT_CHAT_MAX_BODY_BYTES,
+  );
+}
+
+export function getUpstreamTimeoutMs(): number {
+  return parsePositiveInt(
+    process.env.BFF_UPSTREAM_TIMEOUT_MS,
+    DEFAULT_UPSTREAM_TIMEOUT_MS,
+  );
+}
+
+export function getSseTimeoutMs(): number {
+  return parsePositiveInt(process.env.BFF_SSE_TIMEOUT_MS, DEFAULT_SSE_TIMEOUT_MS);
+}
+
 export function isSecureRequest(request: NextRequest): boolean {
-  if (process.env.COOKIE_SECURE === "true") return true;
-  if (process.env.COOKIE_SECURE === "false") return false;
-  const forwardedProto = request.headers.get("x-forwarded-proto");
-  if (forwardedProto) {
-    return forwardedProto.split(",")[0].trim().toLowerCase() === "https";
-  }
-  return request.url.startsWith("https://");
+  return resolveSecureCookieFlag(request.headers, request.url, process.env);
 }
 
 export function verifySameOrigin(request: NextRequest): NextResponse | null {
-  const origin = request.headers.get("origin");
-  if (!origin) return null;
-  const host = request.headers.get("host");
-  if (!host) return null;
-  try {
-    const parsedOrigin = new URL(origin);
-    if (parsedOrigin.host !== host) {
-      return NextResponse.json(
-        { error: { code: "CSRF_ORIGIN_MISMATCH", message: "Cross-origin mutation blocked." } },
-        { status: 403 },
-      );
-    }
-  } catch {
+  const result = evaluateSameOrigin(request.headers, request.url, process.env);
+  if (!result.ok) {
     return NextResponse.json(
-      { error: { code: "CSRF_ORIGIN_MISMATCH", message: "Invalid request origin." } },
+      { error: { code: result.code, message: result.message } },
       { status: 403 },
     );
   }
   return null;
+}
+
+export async function readBoundedBody(
+  request: NextRequest,
+  maxBytes: number,
+): Promise<{ ok: true; body: string } | { ok: false; response: NextResponse }> {
+  const contentLengthRaw = request.headers.get("content-length");
+  if (contentLengthRaw !== null) {
+    const parsedLength = Number.parseInt(contentLengthRaw.trim(), 10);
+    if (!Number.isFinite(parsedLength) || parsedLength < 0) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          { error: { code: "INVALID_CONTENT_LENGTH", message: "Invalid Content-Length header." } },
+          { status: 400 },
+        ),
+      };
+    }
+    if (parsedLength > maxBytes) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          {
+            error: {
+              code: "PAYLOAD_TOO_LARGE",
+              message: `Request body exceeds maximum size of ${maxBytes} bytes.`,
+            },
+          },
+          { status: 413 },
+        ),
+      };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: true, body: "" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          response: NextResponse.json(
+            {
+              error: {
+                code: "PAYLOAD_TOO_LARGE",
+                message: `Request body exceeds maximum size of ${maxBytes} bytes.`,
+              },
+            },
+            { status: 413 },
+          ),
+        };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, body: new TextDecoder("utf-8").decode(combined) };
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
 }
 
 export async function setSessionCookie(
@@ -90,7 +185,9 @@ export async function proxyAuthenticatedRequest(
 
   let bodyText: string | undefined;
   if (method === "POST" || method === "PUT" || method === "PATCH") {
-    bodyText = await request.text();
+    const bodyResult = await readBoundedBody(request, getMaxJsonBodyBytes());
+    if (!bodyResult.ok) return bodyResult.response;
+    bodyText = bodyResult.body;
   }
 
   try {
@@ -104,6 +201,7 @@ export async function proxyAuthenticatedRequest(
       },
       body: bodyText && bodyText.length > 0 ? bodyText : undefined,
       cache: "no-store",
+      signal: AbortSignal.timeout(getUpstreamTimeoutMs()),
     });
 
     const data = await upstream.json().catch(() => ({
@@ -115,7 +213,13 @@ export async function proxyAuthenticatedRequest(
     }
 
     return NextResponse.json(data, { status: upstream.status });
-  } catch {
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      return NextResponse.json(
+        { error: { code: "GATEWAY_TIMEOUT", message: "Backend request timed out." } },
+        { status: 504 },
+      );
+    }
     return NextResponse.json(
       { error: { code: "BACKEND_UNAVAILABLE", message: "Backend service is unavailable." } },
       { status: 503 },
@@ -139,7 +243,14 @@ export async function proxyAuthenticatedSSEStream(
     );
   }
 
-  const bodyText = await request.text();
+  const bodyResult = await readBoundedBody(request, getMaxChatBodyBytes());
+  if (!bodyResult.ok) return bodyResult.response;
+  const bodyText = bodyResult.body;
+
+  const combinedSignal = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(getSseTimeoutMs()),
+  ]);
 
   try {
     const upstream = await fetch(`${getBackendBaseUrl()}${backendPath}`, {
@@ -151,7 +262,7 @@ export async function proxyAuthenticatedSSEStream(
       },
       body: bodyText,
       cache: "no-store",
-      signal: request.signal,
+      signal: combinedSignal,
     });
 
     if (upstream.status === 401) {
@@ -182,8 +293,14 @@ export async function proxyAuthenticatedSSEStream(
       headers,
     });
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
+    if (request.signal.aborted) {
       return new Response(null, { status: 499 });
+    }
+    if (isTimeoutError(err)) {
+      return NextResponse.json(
+        { error: { code: "GATEWAY_TIMEOUT", message: "Chat stream timed out." } },
+        { status: 504 },
+      );
     }
     return NextResponse.json(
       { error: { code: "BACKEND_UNAVAILABLE", message: "Backend service is unavailable." } },

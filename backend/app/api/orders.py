@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, Body, Request, status
 
 from app.api.deps import CurrentUserDep, DbSessionDep, SettingsDep
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.schemas.order import (
     OrderCancelRequest,
     OrderListResponse,
@@ -43,6 +44,11 @@ async def preview_order_endpoint(
     payload: OrderPreviewRequest = Body(default_factory=OrderPreviewRequest),
 ) -> OrderPreviewResponse:
     """Validate the authenticated user's cart and issue a 5-minute single-use confirmation ID."""
+    preview_limiter: SlidingWindowRateLimiter = (
+        request.app.state.order_preview_user_rate_limiter
+    )
+    preview_limiter.check_or_raise(f"preview:user:{current_user.id}")
+
     return await preview_order(
         session,
         current_user,

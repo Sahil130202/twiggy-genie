@@ -59,6 +59,17 @@ class Settings(BaseSettings):
     jwt_issuer: str = Field(default="twiggy-genie")
     jwt_access_token_ttl_minutes: int = Field(default=60, ge=1, le=1440)
 
+    # Authentication, chat, and order-preview abuse protection (F-07)
+    auth_login_ip_rate_limit_requests: int = Field(default=30, ge=1, le=100_000)
+    auth_login_account_rate_limit_requests: int = Field(default=10, ge=1, le=100_000)
+    auth_login_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    auth_register_ip_rate_limit_requests: int = Field(default=20, ge=1, le=100_000)
+    auth_register_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    chat_user_rate_limit_requests: int = Field(default=30, ge=1, le=100_000)
+    chat_user_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    order_preview_user_rate_limit_requests: int = Field(default=30, ge=1, le=100_000)
+    order_preview_user_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
     # Mandatory evaluator token endpoint controls (fail-closed in production)
     enable_eval_token_endpoint: bool | None = Field(default=None)
     allow_eval_token_in_production: bool = Field(default=False)
@@ -92,6 +103,10 @@ class Settings(BaseSettings):
     anthropic_api_key: str = Field(default="")
     anthropic_model: str = Field(default="claude-3-5-haiku-latest")
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_retry_base_delay_seconds: float = Field(default=0.5, ge=0.0, le=10.0)
+    llm_retry_max_delay_seconds: float = Field(default=5.0, ge=0.0, le=30.0)
+    sse_heartbeat_interval_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     agent_max_tool_iterations: int = Field(default=8, ge=1, le=20)
 
     @field_validator("enable_eval_token_endpoint", mode="before")

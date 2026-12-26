@@ -57,14 +57,22 @@ async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     db_engine: AsyncEngine,
     test_db_url: str,
 ) -> None:
-    """Verify downgrade -1 cleans additive migration and re-running upgrade head restores all tables + pg_trgm."""
-    # Start at head (0003) -> verify all 13 tables, pg_trgm, and confirmation_gate_state exist.
+    """Verify downgrade steps clean additive migrations and re-upgrade restores full schema."""
+    # Start at head (0004) -> verify all core tables, revoked_tokens, pg_trgm, and gate state exist.
     tables_at_head = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_at_head)
+    assert "revoked_tokens" in tables_at_head
     assert await _has_pg_trgm(db_engine)
     assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
 
-    # Downgrade one revision (0003 -> 0002) and verify column dropped cleanly while tables remain intact.
+    # Downgrade one revision (0004 -> 0003) and verify revoked_tokens dropped cleanly.
+    run_alembic(["downgrade", "-1"], test_db_url)
+    tables_at_0003 = await _public_tables(db_engine)
+    assert EXPECTED_TABLES.issubset(tables_at_0003)
+    assert "revoked_tokens" not in tables_at_0003
+    assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
+
+    # Downgrade one more revision (0003 -> 0002) and verify confirmation_gate_state dropped cleanly.
     run_alembic(["downgrade", "-1"], test_db_url)
     tables_at_prev = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_at_prev)
@@ -75,12 +83,14 @@ async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     run_alembic(["downgrade", "base"], test_db_url)
     tables_after_downgrade = await _public_tables(db_engine)
     assert EXPECTED_TABLES.isdisjoint(tables_after_downgrade)
+    assert "revoked_tokens" not in tables_after_downgrade
     assert not await _has_pg_trgm(db_engine)
 
     # Upgrade back to head cleanly.
     run_alembic(["upgrade", "head"], test_db_url)
     tables_reupgraded = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_reupgraded)
+    assert "revoked_tokens" in tables_reupgraded
     assert await _has_pg_trgm(db_engine)
     assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
 

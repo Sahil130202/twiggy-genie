@@ -23,7 +23,7 @@ from app.core.db import build_async_engine, build_session_factory, check_databas
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.rate_limit import SlidingWindowRateLimiter
-from app.core.security import require_jwt_secret
+from app.core.security import require_eval_token_header_secret, require_jwt_secret
 from app.mcp_server.middleware import MCPSecurityASGIApp
 from app.mcp_server.server import create_mcp_server
 
@@ -49,6 +49,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             require_jwt_secret(settings)
             if settings.jwt_algorithm != "HS256":
                 raise RuntimeError("Unsupported JWT_ALGORITHM configured in production.")
+            if settings.eval_token_endpoint_enabled:
+                require_eval_token_header_secret(settings)
         engine = build_async_engine(settings)
         app.state.settings = settings
         app.state.engine = engine
@@ -60,6 +62,26 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.mcp_rate_limiter = SlidingWindowRateLimiter(
             max_requests=settings.mcp_rate_limit_requests,
             window_seconds=settings.mcp_rate_limit_window_seconds,
+        )
+        app.state.auth_login_ip_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.auth_login_ip_rate_limit_requests,
+            window_seconds=settings.auth_login_rate_limit_window_seconds,
+        )
+        app.state.auth_login_account_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.auth_login_account_rate_limit_requests,
+            window_seconds=settings.auth_login_rate_limit_window_seconds,
+        )
+        app.state.auth_register_ip_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.auth_register_ip_rate_limit_requests,
+            window_seconds=settings.auth_register_rate_limit_window_seconds,
+        )
+        app.state.chat_user_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.chat_user_rate_limit_requests,
+            window_seconds=settings.chat_user_rate_limit_window_seconds,
+        )
+        app.state.order_preview_user_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.order_preview_user_rate_limit_requests,
+            window_seconds=settings.order_preview_user_rate_limit_window_seconds,
         )
         logger.info(
             "Twiggy Genie backend starting",
@@ -77,14 +99,23 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         version="0.5.0-a",
         description="Twiggy Genie backend (Phase 5A / M4A: Commerce API + Authenticated Streamable HTTP MCP Server + Safe Genie Agent Backend).",
         lifespan=lifespan,
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
     )
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Eval-Token-Secret",
+        ],
+        expose_headers=["X-Conversation-Id", "Retry-After"],
     )
     register_exception_handlers(app)
 

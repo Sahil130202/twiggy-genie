@@ -1,5 +1,6 @@
 """Argon2id password security, password policy, and reusable HS256 JWT verification."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import secrets
@@ -11,11 +12,12 @@ from fastapi import status
 import jwt
 from jwt import InvalidTokenError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.models.user import User
+from app.models.user import RevokedToken, User
 
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
@@ -124,6 +126,50 @@ def verify_dummy_password(password: str) -> None:
     verify_password(password, _DUMMY_PASSWORD_HASH)
 
 
+async def hash_password_async(password: str) -> str:
+    """Offload CPU-bound Argon2id hashing off the asyncio event loop (F-07)."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def generate_unusable_password_hash_async() -> str:
+    """Offload Argon2id hashing for eval-user creation off the event loop (F-07)."""
+    return await asyncio.to_thread(generate_unusable_password_hash)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    """Offload CPU-bound Argon2id verification off the asyncio event loop (F-07)."""
+    return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+async def verify_dummy_password_async(password: str) -> None:
+    """Offload constant-time dummy Argon2id verification off the event loop (F-07)."""
+    await asyncio.to_thread(verify_dummy_password, password)
+
+
+def _validate_strong_production_secret(secret: str) -> str:
+    """Validate that a secret is strong and non-placeholder for production use."""
+    stripped = secret.strip() if secret else ""
+    if len(stripped) < MIN_JWT_SECRET_LENGTH:
+        raise AppError(
+            code="SERVER_MISCONFIGURED",
+            message="Authentication service is not properly configured.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+    lowered = stripped.lower()
+    if (
+        lowered in _KNOWN_COMMITTED_SECRETS
+        or any(lowered.startswith(prefix) for prefix in _KNOWN_INSECURE_PREFIXES)
+        or any(marker in lowered for marker in _KNOWN_INSECURE_SUBSTRINGS)
+        or len(set(stripped)) < _MIN_PRODUCTION_SECRET_UNIQUE_CHARS
+    ):
+        raise AppError(
+            code="SERVER_MISCONFIGURED",
+            message="Authentication service is not properly configured.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+    return secret
+
+
 def require_jwt_secret(settings: Settings) -> str:
     """Validate and return configured JWT signing secret (never falls back to hardcoded secret).
 
@@ -141,20 +187,13 @@ def require_jwt_secret(settings: Settings) -> str:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
     if settings.is_production:
-        stripped = secret.strip()
-        lowered = stripped.lower()
-        if (
-            lowered in _KNOWN_COMMITTED_SECRETS
-            or any(lowered.startswith(prefix) for prefix in _KNOWN_INSECURE_PREFIXES)
-            or any(marker in lowered for marker in _KNOWN_INSECURE_SUBSTRINGS)
-            or len(set(stripped)) < _MIN_PRODUCTION_SECRET_UNIQUE_CHARS
-        ):
-            raise AppError(
-                code="SERVER_MISCONFIGURED",
-                message="Authentication service is not properly configured.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+        return _validate_strong_production_secret(secret)
     return secret
+
+
+def require_eval_token_header_secret(settings: Settings) -> str:
+    """Require a strong non-empty EVAL_TOKEN_HEADER_SECRET when eval endpoint is enabled in production."""
+    return _validate_strong_production_secret(settings.eval_token_header_secret).strip()
 
 
 def mint_access_token(
@@ -267,10 +306,14 @@ async def resolve_authenticated_user(
     session: AsyncSession,
     settings: Settings,
 ) -> User:
-    """Verify JWT and load the live User record from PostgreSQL (reusable by REST & MCP)."""
+    """Verify JWT, reject revoked `jti`s, and load the live User from PostgreSQL."""
     claims = decode_and_verify_token(token, settings)
     user = (
-        await session.execute(select(User).where(User.id == claims.user_id))
+        await session.execute(
+            select(User)
+            .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
+            .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
+        )
     ).scalar_one_or_none()
     if user is None:
         raise AppError(
@@ -280,3 +323,39 @@ async def resolve_authenticated_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+async def revoke_token(
+    token: str,
+    session: AsyncSession,
+    settings: Settings,
+) -> TokenClaims:
+    """Authenticate and durably revoke a Bearer JWT by persisting its `jti` (F-08)."""
+    claims = decode_and_verify_token(token, settings)
+    user_id = (
+        await session.execute(
+            select(User.id)
+            .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
+            .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
+        )
+    ).scalar_one_or_none()
+    if user_id is None:
+        raise AppError(
+            code="UNAUTHORIZED",
+            message="Invalid or expired authentication token.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    stmt = (
+        pg_insert(RevokedToken)
+        .values(
+            jti=claims.jti,
+            user_id=user_id,
+            expires_at=claims.expires_at,
+        )
+        .on_conflict_do_nothing(index_elements=["jti"])
+    )
+    await session.execute(stmt)
+    await session.commit()
+    return claims
