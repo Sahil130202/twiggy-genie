@@ -1,0 +1,214 @@
+# ==============================================================================
+# Twiggy Genie — Complete Local Stack Behind Tailscale Funnel (₹0 Public HTTPS)
+#
+# Isolation & security invariants:
+# - Unique project name recommended: `-p twiggy-funnel` (does not touch other
+#   local Docker stacks or existing volumes).
+# - PostgreSQL 16, Redis 7, FastAPI backend, and Next.js frontend publish ZERO
+#   host ports — reachable strictly through Caddy on internal network.
+# - Caddy binds strictly to loopback `127.0.0.1:18080:8080` for Tailscale Funnel.
+# - Prometheus binds strictly to loopback `127.0.0.1:19090:9090` (never public).
+# - Preserves ENVIRONMENT=production hardened gates, non-root containers,
+#   Redis `noeviction` + `fail_closed`, HttpOnly+Secure cookies, CSRF, JWT
+#   revocation, rate limiting, SSE, MCP, and secret redaction.
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-twiggy_genie}
+      POSTGRES_USER: ${POSTGRES_USER:-twiggy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    networks:
+      - funnel_internal
+    volumes:
+      - postgres_funnel_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-extensions.sql:/docker-entrypoint-initdb.d/01-extensions.sql:ro
+    cpus: "1.5"
+    mem_limit: 1024m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-twiggy} -d ${POSTGRES_DB:-twiggy_genie}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    networks:
+      - funnel_internal
+    volumes:
+      - ./infra/redis/redis.free-vm.conf:/usr/local/etc/redis/redis.conf:ro
+    cpus: "0.5"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: twiggy-genie/backend:funnel
+    user: appuser
+    restart: unless-stopped
+    stop_grace_period: 35s
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+      - --timeout-graceful-shutdown
+      - "30"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-twiggy}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-twiggy_genie}
+      DB_POOL_SIZE: 10
+      DB_MAX_OVERFLOW: 20
+      DB_COMMAND_TIMEOUT_SECONDS: 20
+      DB_STATEMENT_TIMEOUT_MS: 15000
+      DB_LOCK_TIMEOUT_MS: 5000
+      DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: 30000
+      DATASET_DIR: /app/data/twiggy_genie_v1
+      CORS_ORIGINS: ${APP_ORIGIN:?APP_ORIGIN must be set (e.g. https://<node>.<tailnet>.ts.net)}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      JWT_ACCESS_TOKEN_TTL_MINUTES: ${JWT_ACCESS_TOKEN_TTL_MINUTES:-60}
+      CONFIRMATION_TTL_SECONDS: ${CONFIRMATION_TTL_SECONDS:-300}
+      HIGH_VALUE_THRESHOLD_INR: ${HIGH_VALUE_THRESHOLD_INR:-2000}
+      ENABLE_EVAL_TOKEN_ENDPOINT: "false"
+      ALLOW_EVAL_TOKEN_IN_PRODUCTION: "false"
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.0.10/32,172.31.0.20/32}
+      RATE_LIMIT_BACKEND: redis
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      RATE_LIMIT_REDIS_FAILURE_MODE: fail_closed
+      RATE_LIMIT_LOCAL_MAX_KEYS: 10000
+      METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:?METRICS_BEARER_TOKEN must be set}
+      MCP_MAX_BODY_BYTES: 65536
+      MCP_RATE_LIMIT_REQUESTS: 300
+      MCP_RATE_LIMIT_WINDOW_SECONDS: 60
+      LLM_PROVIDER: gemini
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?GEMINI_API_KEY must be set}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      LLM_TIMEOUT_SECONDS: 30
+      AGENT_MAX_TOOL_ITERATIONS: 8
+    networks:
+      - funnel_internal
+      - funnel_egress
+    volumes:
+      - ./data/twiggy_genie_v1:/app/data/twiggy_genie_v1:ro
+    cpus: "1.5"
+    mem_limit: 1024m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${APP_ORIGIN:?APP_ORIGIN must be set}
+    image: twiggy-genie/frontend:funnel
+    user: node
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      APP_ORIGIN: ${APP_ORIGIN:?APP_ORIGIN must be set}
+      COOKIE_SECURE: "true"
+      TRUST_PROXY_HEADERS: "true"
+      NEXT_PUBLIC_API_URL: ${APP_ORIGIN:?APP_ORIGIN must be set}
+      BACKEND_INTERNAL_URL: http://backend:8000
+    networks:
+      funnel_internal:
+        ipv4_address: 172.31.0.20
+    cpus: "1.0"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      funnel_internal:
+        ipv4_address: 172.31.0.10
+      funnel_egress: {}
+    ports:
+      - "127.0.0.1:${FUNNEL_PROXY_PORT:-18080}:8080"
+    volumes:
+      - ./infra/proxy/Caddyfile.funnel:/etc/caddy/Caddyfile:ro
+    cpus: "0.5"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "caddy", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    networks:
+      - funnel_internal
+      - funnel_egress
+    ports:
+      - "127.0.0.1:${FUNNEL_PROMETHEUS_PORT:-19090}:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.staging.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ${METRICS_TOKEN_FILE:?METRICS_TOKEN_FILE must be set}:/etc/prometheus/metrics_bearer_token:ro
+    cpus: "0.25"
+    mem_limit: 512m
+
+networks:
+  funnel_internal:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+  funnel_egress:
+    driver: bridge
+
+volumes:
+  postgres_funnel_data:

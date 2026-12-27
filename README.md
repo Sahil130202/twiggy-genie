@@ -1,5 +1,9 @@
 # Twiggy Genie — India AI Open Hackathon
 
+> **Live Public Demo (₹0):** https://twiggy-genie.tailf69fc0.ts.net *(self-hosted via Docker Compose + Caddy + Tailscale Funnel; see [FUNNEL_RECOVERY.md](file:///Users/sahilnayak/Desktop/India%20AI%20Open/docs/FUNNEL_RECOVERY.md) for uptime caveat)*
+>
+> **GitHub Repository:** https://github.com/Sahil130202/twiggy-genie *(currently private until owner approves visibility change)*
+>
 > **Cumulative Project Record**: This README records only verified facts, executed commands, and actual test results. Updated after every milestone.
 
 ---
@@ -8,7 +12,15 @@
 
 **Twiggy Genie** is an AI-powered conversational food ordering platform built for the **India AI Open Hackathon (Round 2 — AI Engineer Build Track)**.
 
-Users interact with **Genie**—a multi-turn conversational web agent—or connect any external **Model Context Protocol (MCP)** client to search restaurants, browse menus, manage carts, preview orders, place confirmed orders, and track/cancel deliveries. Every critical safety constraint—supported allergens (`7` canonical tags), fail-closed unverifiable allergens, dietary restrictions (`veg`, `jain`, `eggetarian`, `nonveg` — distinct from `dish.veg_type="egg"`), closed restaurants, item availability, 5-minute single-use order confirmations, cart-mutation protection, request-specific spending limits (`max_total_inr`), persistent profile budgets (`budget_inr`), high-value (`>₹2,000`) secondary confirmations, and prompt-injection resilience—is enforced **deterministically in backend code**, never solely via LLM prompts.
+- **Problem:** LLM-powered ordering assistants can hallucinate prices, ignore dietary/allergen constraints, fall for prompt injections inside restaurant descriptions, silently exceed budgets, or place duplicate/unconfirmed orders.
+- **Solution:** An untrusted conversational **Genie** agent (Gemini `gemini-3.5-flash-lite`) strictly sandboxed behind an authenticated **Model Context Protocol (MCP)** server exposing the 8 required tools over **120 restaurants** and **3,000 dishes**, where every safety, allergen, diet (`veg`, `jain`, `eggetarian`, `nonveg` — distinct from `dish.veg_type="egg"`), budget, confirmation, concurrency, and lifecycle invariant is enforced **deterministically in FastAPI + PostgreSQL 16 + Redis 7**.
+- **Demo Workflow:** Open `/register` → pick city, diet, and allergens → enter `/genie` → chat in natural language (live SSE + tool trace + restaurant/menu cards) → add dishes via structured actions → preview order (5-min single-use confirmation snapshot) → explicitly confirm → track & cancel orders → sign out (JWT revoked immediately across REST and `/mcp`).
+- **Known Limitations:**
+  - The live demo URL runs on a local Mac via **Tailscale Funnel** (not 24/7 cloud hosting); the Mac must stay awake and online.
+  - Real cloud S3/GCS backup buckets, multi-AZ managed Redis HA/Sentinel failover, and live Alertmanager webhook delivery were tested locally/mocked rather than in paid cloud infrastructure.
+  - `POST /api/eval/token` is intentionally disabled (`404`/`403`) on the hardened public deployment (`ENVIRONMENT=production`) and enabled on dedicated evaluation environments (`ENVIRONMENT=evaluation`).
+  - Bonus items (voice input, Hinglish, external MCP kit) are deferred.
+- **Static Preview Note:** An isolated GitHub Pages static preview build (`frontend/scripts/build-pages.mjs` + `.github/workflows/pages.yml`) is included in the repository; it renders static overview/walkthrough routes only and does not replace the full backend.
 
 ---
 
@@ -23,7 +35,7 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 | **M4A/B — Genie AI Agent & Next.js Web UI** | **Complete** | Live `gemini-3.5-flash-lite` via MCP-only bridge, SSE streaming, tool trace, confirmation cards, live cart & order tracker |
 | **M5 — Backend-Enforced Safety Guardrails** | **Complete** | `15/15` standalone guardrail suite (`eval.guardrail_suite`), fail-closed allergens, Jain `NULL` block, prompt-injection defense |
 | **M6 — Evaluation Framework & 40-Intent Benchmark** | **Complete** | Unchanged dataset & graders, baseline + hardened live Gemini runs preserved in `eval/` |
-| **Production Hardening (Waves 1–5.1)** | **Complete** | `349` backend tests, `35` frontend tests, `4` Playwright Chromium E2E, `TWIGGYGCM2`/`TWIGGYMANIFEST1` backups, Redis `noeviction` + fail-closed, local staging rehearsal passed |
+| **Production Hardening (Waves 1–5.1)** | **Complete** | `349` backend tests, `35` frontend tests, `4` Playwright Chromium E2E, `TWIGGYGCM2`/`TWIGGYMANIFEST1` backups, Redis `noeviction` + fail-closed, local staging rehearsal + live Tailscale Funnel HTTPS passed |
 | **Bonus (Voice / Hinglish / External MCP Kit)** | **Not Implemented** | Deferred after completing all mandatory M1–M6 milestones |
 
 ### Test Logins & Evaluator Access
