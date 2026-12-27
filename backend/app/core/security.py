@@ -186,7 +186,7 @@ def require_jwt_secret(settings: Settings) -> str:
             message="Authentication service is not properly configured.",
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    if settings.is_production:
+    if settings.is_hardened:
         return _validate_strong_production_secret(secret)
     return secret
 

@@ -44,11 +44,11 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,
         )
     if provider_name == "mock":
-        if settings.is_production:
+        if settings.is_hardened:
             raise LLMProviderError(
                 provider=provider_name,
                 code="LLM_UNSUPPORTED_PROVIDER",
-                message="LLM_PROVIDER=mock is forbidden in production.",
+                message="LLM_PROVIDER=mock is forbidden in staging/production.",
             )
         if settings.e2e_mock_scenario:
             return DeterministicE2EMockProvider()

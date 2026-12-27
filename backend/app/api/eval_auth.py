@@ -43,7 +43,7 @@ async def create_eval_token_endpoint(
     client_ip = get_client_ip(request, settings.trusted_proxy_ips_set)
     await rate_limiter.check_or_raise_async(client_ip)
 
-    if settings.is_production:
+    if settings.is_hardened:
         configured_secret = require_eval_token_header_secret(settings)
     else:
         configured_secret = settings.eval_token_header_secret.strip()

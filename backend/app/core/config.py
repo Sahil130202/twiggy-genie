@@ -8,6 +8,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"production", "prod"})
+_STAGING_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "stage"})
 _EVAL_DEFAULT_ENABLED_ENVIRONMENTS: frozenset[str] = frozenset(
     {"development", "dev", "test", "evaluation", "eval"}
 )
@@ -149,6 +150,15 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.normalized_environment in _PRODUCTION_ENVIRONMENTS
+
+    @property
+    def is_staging(self) -> bool:
+        return self.normalized_environment in _STAGING_ENVIRONMENTS
+
+    @property
+    def is_hardened(self) -> bool:
+        """True for both staging and production: enforces strict secrets, Redis fail-closed, no mock LLM, no public docs."""
+        return self.is_production or self.is_staging
 
     @property
     def effective_rate_limit_backend(self) -> Literal["memory", "redis"]:

@@ -103,18 +103,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if settings.is_production:
+        if settings.is_hardened:
             require_jwt_secret(settings)
             if settings.jwt_algorithm != "HS256":
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="Unsupported JWT_ALGORITHM configured in production.",
+                    message="Unsupported JWT_ALGORITHM configured in staging/production.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             if settings.llm_provider.strip().lower() == "mock":
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="LLM_PROVIDER=mock is forbidden in production.",
+                    message="LLM_PROVIDER=mock is forbidden in staging/production.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             if settings.eval_token_endpoint_enabled:
@@ -122,26 +122,26 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             if settings.effective_rate_limit_backend != "redis":
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="Production requires RATE_LIMIT_BACKEND=redis (no local fallback).",
+                    message="Staging/production requires RATE_LIMIT_BACKEND=redis (no local fallback).",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             if settings.rate_limit_redis_failure_mode != "fail_closed":
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="Production requires RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed.",
+                    message="Staging/production requires RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             trusted_proxies = settings.trusted_proxy_ips_set
             if not trusted_proxies:
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="TRUSTED_PROXY_IPS must be explicitly configured in production.",
+                    message="TRUSTED_PROXY_IPS must be explicitly configured in staging/production.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             if any(entry in {"0.0.0.0/0", "::/0", "*"} for entry in trusted_proxies):
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="TRUSTED_PROXY_IPS must not contain wildcard ranges in production.",
+                    message="TRUSTED_PROXY_IPS must not contain wildcard ranges in staging/production.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             if settings.metrics_bearer_token.strip():
@@ -267,9 +267,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         version="0.5.0-a",
         description="Twiggy Genie backend (Phase 5A / M4A: Commerce API + Authenticated Streamable HTTP MCP Server + Safe Genie Agent Backend).",
         lifespan=lifespan,
-        docs_url=None if settings.is_production else "/docs",
-        redoc_url=None if settings.is_production else "/redoc",
-        openapi_url=None if settings.is_production else "/openapi.json",
+        docs_url=None if settings.is_hardened else "/docs",
+        redoc_url=None if settings.is_hardened else "/redoc",
+        openapi_url=None if settings.is_hardened else "/openapi.json",
     )
 
     app.add_middleware(RequestIdASGIApp)
@@ -416,7 +416,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         """
         app_settings: Settings = request.app.state.settings
         required_token = app_settings.metrics_bearer_token.strip()
-        if app_settings.is_production and not required_token:
+        if app_settings.is_hardened and not required_token:
             return PlainTextResponse(
                 content="Metrics endpoint disabled.\n",
                 status_code=status.HTTP_404_NOT_FOUND,
