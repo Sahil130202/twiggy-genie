@@ -36,10 +36,18 @@ test.describe("Twiggy Genie — Full-Stack Chromium E2E (O-1)", () => {
     await expect(page).toHaveURL(/\/genie$/);
     await expect(page.getByText(/What are you craving today, Priya/i)).toBeVisible();
 
-    // --- 2. HttpOnly Authentication Cookie verification ---
-    const documentCookie = await page.evaluate(() => document.cookie);
-    expect(documentCookie).not.toContain("twiggy_access_token");
-    expect(documentCookie).not.toContain("eyJ");
+    // --- 2. HttpOnly Authentication Cookie + Zero Browser Storage Token verification (A-11) ---
+    const storageSnapshot = await page.evaluate(() => ({
+      cookie: document.cookie,
+      localStorage: JSON.stringify(window.localStorage),
+      sessionStorage: JSON.stringify(window.sessionStorage),
+    }));
+    expect(storageSnapshot.cookie).not.toContain("twiggy_access_token");
+    expect(storageSnapshot.cookie).not.toContain("eyJ");
+    expect(storageSnapshot.localStorage).not.toContain("twiggy_access_token");
+    expect(storageSnapshot.localStorage).not.toContain("eyJ");
+    expect(storageSnapshot.sessionStorage).not.toContain("twiggy_access_token");
+    expect(storageSnapshot.sessionStorage).not.toContain("eyJ");
 
     const cookies = await context.cookies();
     const authCookie = cookies.find((c) => c.name === "twiggy_access_token");
