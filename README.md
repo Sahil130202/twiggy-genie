@@ -566,4 +566,37 @@ Following approval of Wave 2C (`acde715`, `38e1a82`) and the read-only Wave 3 au
 - **Alembic & Compose**: `0004_add_revoked_tokens (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), historical `eval/results/*`, and `backend/alembic/` untouched.
 
-**Status**: Mandatory milestones **M1–M6**, **Wave 1**, **Wave 2 (A/B/C)**, and **Wave 3A (F-11, F-10, F-15, F-23)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 3A review before beginning Wave 3B.
+**Status**: Mandatory milestones **M1–M6**, **Wave 1**, **Wave 2 (A/B/C)**, **Wave 3A (F-11, F-10, F-15, F-23)**, and **Wave 3B (F-11 follow-up, F-03, F-16, F-17, F-20)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 3B review before beginning Wave 3C.
+
+---
+
+## 14. Production-Hardening F-11 Follow-Up & Wave 3B (F-03, F-16, F-17 & F-20)
+
+Following approval of Wave 3A (`65f74b9`, `d7a699d`), the targeted **F-11 explicit conversation-scoping follow-up** and **Wave 3B database/MCP hardening** were implemented (`afc4e7e`) with additive migration `0005_wave3_db_constraints_and_indexes` (parent `0004_add_revoked_tokens`) and verified against PostgreSQL `16.16` and Redis `7`:
+
+- **F-11 Follow-Up — Strict Explicit Conversation Scoping (`conversation_context.py`, `catalog_service.py`, `cart_service.py`, `order_service.py`)**:
+  - Removed latest-conversation inference completely from `resolve_conversation_constraints()` and all catalog/cart/order callers.
+  - Requests carrying an explicit `conversation_id` (Genie, MCP via `X-Twiggy-Conversation-Id`, or REST) validate ownership (`404` on cross-user/unknown IDs) and enforce that conversation's temporary unsupported allergens and request cap.
+  - Requests without `conversation_id` enforce **permanent profile restrictions (`users.unsupported_allergens`) only** — honoring a user's `"Keep for this chat only"` decline without leaking temporary restrictions into unrelated REST/MCP calls or new conversations.
+- **F-03 — Unique Order Lifecycle Event Constraint (`models/order.py`, `0005_wave3_db_constraints_and_indexes.py`)**:
+  - Enforced `UNIQUE(order_id, status)` (`uq_order_status_events_order_id_status`) at PostgreSQL level, directly rejecting duplicate lifecycle inserts.
+- **F-16 — Financial Arithmetic Checks, Single-Restaurant Cart Triggers & Optional `Cart.version` Concurrency (`models/{order,cart}.py`, `schemas/cart.py`, `services/cart_service.py`, `api/cart.py`, `0005_wave3_db_constraints_and_indexes.py`)**:
+  - Added PostgreSQL `CHECK` constraints `ck_order_confirmations_grand_total_arithmetic`, `ck_orders_grand_total_arithmetic`, `ck_orders_cancelled_at_consistency` (`(status = 'CANCELLED') = (cancelled_at IS NOT NULL)`), `ck_order_items_line_total_arithmetic`, and `ck_carts_version_positive` (`version >= 1`).
+  - Added concurrency-safe PostgreSQL triggers `trg_cart_items_restaurant_consistency` (acquiring `FOR SHARE` on the parent `carts` row) and `trg_carts_restaurant_change_consistency`, with explicit SQLAlchemy flush ordering in `cart_service.py`.
+  - Added optional `expected_version` optimistic concurrency across all cart mutations (`POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{dish_id}`, `DELETE /api/cart`, `POST /api/cart/remove-incompatible`), returning `409 CART_VERSION_CONFLICT` on stale versions.
+  - Migration `0005` widens `alembic_version.version_num` to `VARCHAR(64)` and runs a strict read-only 7-check data-integrity preflight before applying constraints (raising `RuntimeError` rather than silently altering inconsistent records).
+- **F-17 — Conversation `updated_at` Advancement & Value-Level Telemetry Sanitisation (`orchestrator.py`, `api/conversations.py`, `mcp_server/audit.py`)**:
+  - Updated `conversations.updated_at` on every persisted `user`, `tool`, and `assistant` turn (including browse-only turns without constraint updates).
+  - Applied value-level `redact_log_text` secret scrubbing (`Bearer` JWTs, Gemini/OpenAI/Anthropic keys, connection URIs) and stripped `cart_snapshot_hash`/`snapshot_hash` across `tool_audit_logs`, persisted `role="tool"` messages, and `GET /api/conversations/{id}/messages`.
+- **F-20 — Consolidated MCP Auth Query & PostgreSQL Performance Indexes (`mcp_server/{context,middleware,server}.py`, `models/{catalog,conversation,order,user}.py`, `0005_wave3_db_constraints_and_indexes.py`)**:
+  - Consolidated MCP live `User` + `RevokedToken` + optional owned `Conversation` lookup into a **single SQL query** per request in `middleware.py`, detaching and forwarding `ctx.user` so `server.py` executes **zero duplicate `SELECT users` queries**.
+  - Added 6 targeted PostgreSQL indexes: `ix_restaurants_city_open_lower_cuisine`, `ix_restaurants_description_trgm` (`GIN gin_trgm_ops`), `ix_restaurants_cuisine_trgm` (`GIN gin_trgm_ops`), `ix_conversations_user_updated`, `ix_order_confirmations_status_expires`, and partial `ix_users_eval_created_at` (`WHERE is_eval_user = true`).
+
+### Wave 3B Verification Results (PostgreSQL `16.16` & Redis `7`)
+- **Backend pytest suite**: **`316 passed`** (`0 failed`, `0 skipped`, `91.06s`), including all 8 F-11 follow-up scenarios in `test_wave3a_safety_and_ux.py`, 5 new Wave 3B tests in `test_wave3b_db_and_mcp.py`, and full `0005 -> 0004 -> 0003 -> 0002 -> base -> head` migration cycle in `test_migrations.py`.
+- **`EXPLAIN (ANALYZE, FORMAT JSON)` (10,000-restaurant catalogue, default `enable_seqscan = on`)**: Confirmed PostgreSQL planner selects `ix_restaurants_city_open_lower_cuisine`, `ix_restaurants_description_trgm`, and `ix_restaurants_cuisine_trgm`.
+- **MCP query count**: Verified strictly `1` consolidated `SELECT users ... LEFT OUTER JOIN revoked_tokens ... LEFT OUTER JOIN conversations` per stateless `POST /mcp` `tools/call` and zero duplicate `SELECT users` queries inside `server.py`.
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Frontend tests, typecheck, build & audit**: **`30/30 passed`**, `tsc --noEmit` (`0` errors), `next build` (`PASS`, `19/19` routes), `npm audit` (`found 0 vulnerabilities`).
+- **Alembic & Compose**: `0005_wave3_db_constraints_and_indexes (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
+- **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and historical `eval/results/*` untouched.
