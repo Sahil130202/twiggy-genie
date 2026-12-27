@@ -347,6 +347,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     timeout_seconds=app_settings.redis_socket_timeout_seconds,
                 )
             )
+            rl_metrics_ready: RateLimiterMetrics | None = getattr(
+                request.app.state, "rate_limiter_metrics", None
+            )
+            if rl_metrics_ready is not None:
+                rl_metrics_ready.record_write_readiness(redis_ok, redis_failure_reason)
             if redis_ok:
                 redis_telemetry = await collect_redis_telemetry(
                     redis_client,
@@ -449,20 +454,47 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
         redis_client = getattr(request.app.state, "redis_client", None)
         if redis_client is not None:
-            redis_write_ok, _, _ = await check_redis_write_readiness(
-                redis_client,
-                timeout_seconds=app_settings.redis_socket_timeout_seconds,
-            )
+            # Strictly read-only Redis telemetry: NEVER perform Redis writes on /metrics scrapes.
             telemetry = await collect_redis_telemetry(
                 redis_client,
                 timeout_seconds=app_settings.redis_socket_timeout_seconds,
                 warn_ratio=app_settings.redis_memory_pressure_warn_ratio,
             )
+            last_write_err = snap.get("last_redis_write_error_reason")
+
+            if telemetry is None:
+                redis_up = 0
+                redis_readonly = 1 if last_write_err == "readonly" else 0
+                redis_oom = 1 if last_write_err == "oom" else 0
+            else:
+                tel_readonly = bool(telemetry.get("is_readonly_replica", False))
+                tel_oom = bool(telemetry.get("is_oom_saturated", False))
+                tel_ratio = float(telemetry.get("memory_utilization_ratio", 0.0) or 0.0)
+                tel_maxmem = int(telemetry.get("maxmemory_bytes", 0) or 0)
+                tel_role = telemetry.get("role")
+
+                passive_oom = bool(
+                    last_write_err == "oom" and tel_maxmem > 0 and tel_ratio >= 0.90
+                )
+                passive_readonly = bool(
+                    last_write_err == "readonly" and tel_role != "master"
+                )
+
+                redis_readonly = 1 if (tel_readonly or passive_readonly) else 0
+                redis_oom = 1 if (tel_oom or passive_oom) else 0
+                redis_up = 0 if (redis_readonly or redis_oom) else 1
+
             lines.extend(
                 [
-                    "# HELP twiggy_redis_up 1 when Redis passes write-readiness probe, 0 otherwise.",
+                    "# HELP twiggy_redis_up 1 when Redis is reachable and write-capable (read-only telemetry, no scrape writes), 0 otherwise.",
                     "# TYPE twiggy_redis_up gauge",
-                    f"twiggy_redis_up {1 if redis_write_ok else 0}",
+                    f"twiggy_redis_up {redis_up}",
+                    "# HELP twiggy_redis_readonly 1 when Redis is observed in a READONLY replica state, 0 otherwise.",
+                    "# TYPE twiggy_redis_readonly gauge",
+                    f"twiggy_redis_readonly {redis_readonly}",
+                    "# HELP twiggy_redis_oom_saturated 1 when Redis noeviction memory is saturated/OOM, 0 otherwise.",
+                    "# TYPE twiggy_redis_oom_saturated gauge",
+                    f"twiggy_redis_oom_saturated {redis_oom}",
                 ]
             )
             if telemetry is not None:

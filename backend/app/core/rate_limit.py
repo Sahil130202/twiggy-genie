@@ -30,8 +30,22 @@ from app.core.errors import AppError
 logger = logging.getLogger(__name__)
 
 
+def _classify_redis_error(exc: BaseException) -> str:
+    """Classify a Redis client exception into a bounded failure reason."""
+    if isinstance(exc, OutOfMemoryError):
+        return "oom"
+    if isinstance(exc, ReadOnlyError):
+        return "readonly"
+    msg = str(exc).upper()
+    if "OOM" in msg:
+        return "oom"
+    if "READONLY" in msg:
+        return "readonly"
+    return "connection_error"
+
+
 class RateLimiterMetrics:
-    """Thread-safe counters for rate-limiter operations, errors, and degraded fallback (O-2)."""
+    """Thread-safe counters and passive Redis write-health state for Prometheus metrics (O-2, Wave 4A.1)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -41,16 +55,25 @@ class RateLimiterMetrics:
         self.fail_closed_503_total: int = 0
         self.degraded_fallback_total: int = 0
         self._namespace_errors: dict[str, int] = {}
+        self.last_redis_write_error_reason: str | None = None
 
     def record_allowed(self) -> None:
         with self._lock:
             self.requests_allowed_total += 1
+            self.last_redis_write_error_reason = None
 
     def record_rejected_429(self) -> None:
         with self._lock:
             self.requests_rejected_429_total += 1
+            self.last_redis_write_error_reason = None
 
-    def record_redis_error(self, namespace: str, *, degraded: bool) -> None:
+    def record_redis_error(
+        self,
+        namespace: str,
+        *,
+        degraded: bool,
+        reason: str | None = None,
+    ) -> None:
         with self._lock:
             self.redis_errors_total += 1
             self._namespace_errors[namespace] = self._namespace_errors.get(namespace, 0) + 1
@@ -58,6 +81,15 @@ class RateLimiterMetrics:
                 self.degraded_fallback_total += 1
             else:
                 self.fail_closed_503_total += 1
+            if reason is not None:
+                self.last_redis_write_error_reason = reason
+
+    def record_write_readiness(self, ok: bool, reason: str | None = None) -> None:
+        with self._lock:
+            if ok:
+                self.last_redis_write_error_reason = None
+            else:
+                self.last_redis_write_error_reason = reason or "connection_error"
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:
@@ -68,6 +100,7 @@ class RateLimiterMetrics:
                 "fail_closed_503_total": self.fail_closed_503_total,
                 "degraded_fallback_total": self.degraded_fallback_total,
                 "namespace_errors": dict(self._namespace_errors),
+                "last_redis_write_error_reason": self.last_redis_write_error_reason,
             }
 
 # Atomic sliding-window Lua script using Redis server TIME (immune to worker clock skew).
@@ -282,9 +315,12 @@ class RedisSlidingWindowRateLimiter:
                 args=[self.max_requests, window_ms, nonce],
             )
         except (RedisError, TimeoutError, asyncio.TimeoutError, OSError) as exc:
+            err_reason = _classify_redis_error(exc)
             if self.failure_mode == "fallback_local" and self._fallback is not None:
                 if self._metrics is not None:
-                    self._metrics.record_redis_error(self._namespace, degraded=True)
+                    self._metrics.record_redis_error(
+                        self._namespace, degraded=True, reason=err_reason
+                    )
                 logger.warning(
                     "Redis rate limiter unavailable; using degraded per-worker local fallback",
                     extra={
@@ -298,7 +334,9 @@ class RedisSlidingWindowRateLimiter:
                 return
 
             if self._metrics is not None:
-                self._metrics.record_redis_error(self._namespace, degraded=False)
+                self._metrics.record_redis_error(
+                    self._namespace, degraded=False, reason=err_reason
+                )
             logger.error(
                 "Redis rate limiter unavailable; failing closed with 503",
                 extra={
@@ -409,7 +447,11 @@ async def collect_redis_telemetry(
     timeout_seconds: float = 2.0,
     warn_ratio: float = 0.80,
 ) -> dict[str, object] | None:
-    """Collect Redis memory pressure, maxmemory_policy, and eviction stats (O-2)."""
+    """Collect strictly read-only Redis memory, eviction, and replication telemetry (O-2, Wave 4A.1).
+
+    Performs ZERO Redis writes so Prometheus `/metrics` scrapes remain safe and
+    operational during Redis OOM, READONLY replica states, or connection loss.
+    """
     try:
         mem_info = await asyncio.wait_for(
             redis_client.info("memory"), timeout=timeout_seconds
@@ -417,15 +459,33 @@ async def collect_redis_telemetry(
         stats_info = await asyncio.wait_for(
             redis_client.info("stats"), timeout=timeout_seconds
         )
+        repl_info = await asyncio.wait_for(
+            redis_client.info("replication"), timeout=timeout_seconds
+        )
     except Exception:
         return None
 
-    used_memory = int(mem_info.get("used_memory", 0) or 0)
-    maxmemory = int(mem_info.get("maxmemory", 0) or 0)
-    policy = str(mem_info.get("maxmemory_policy", "unknown") or "unknown")
-    evicted_keys = int(stats_info.get("evicted_keys", 0) or 0)
+    mem_dict = mem_info if isinstance(mem_info, dict) else {}
+    stats_dict = stats_info if isinstance(stats_info, dict) else {}
+    repl_dict = repl_info if isinstance(repl_info, dict) else {}
+
+    used_memory = int(mem_dict.get("used_memory", 0) or 0)
+    maxmemory = int(mem_dict.get("maxmemory", 0) or 0)
+    policy = str(mem_dict.get("maxmemory_policy", "unknown") or "unknown")
+    evicted_keys = int(stats_dict.get("evicted_keys", 0) or 0)
     ratio = round(used_memory / maxmemory, 4) if maxmemory > 0 else 0.0
     memory_pressure = bool(maxmemory > 0 and ratio >= warn_ratio)
+
+    raw_role = repl_dict.get("role")
+    role = str(raw_role).strip().lower() if isinstance(raw_role, str) and raw_role.strip() else None
+    slave_read_only = (
+        int(repl_dict.get("slave_read_only", 1) if repl_dict.get("slave_read_only") is not None else 1)
+        if role == "slave"
+        else 0
+    )
+    is_readonly_replica = bool(role == "slave" and slave_read_only != 0)
+    is_oom_saturated = bool(policy == "noeviction" and maxmemory > 0 and used_memory >= maxmemory)
+    write_capable = (not is_readonly_replica) and (not is_oom_saturated)
 
     if memory_pressure:
         logger.warning(
@@ -447,6 +507,10 @@ async def collect_redis_telemetry(
         "maxmemory_policy": policy,
         "evicted_keys": evicted_keys,
         "memory_pressure": memory_pressure,
+        "role": role,
+        "is_readonly_replica": is_readonly_replica,
+        "is_oom_saturated": is_oom_saturated,
+        "write_capable": write_capable,
     }
 
 
