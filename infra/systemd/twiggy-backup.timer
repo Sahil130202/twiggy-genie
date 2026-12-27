@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Twiggy Genie Encrypted PostgreSQL Backup every 6 hours (O-3)
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00 UTC
+RandomizedDelaySec=180
+Persistent=true
+Unit=twiggy-backup.service
+
+[Install]
+WantedBy=timers.target

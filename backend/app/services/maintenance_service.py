@@ -9,7 +9,11 @@ import argparse
 import asyncio
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import fcntl
 import json
+import os
+import sys
+import time
 
 from sqlalchemy import and_, delete, exists, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -17,6 +21,7 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.db import build_session_factory
+from app.core.logging import redact_log_text
 from app.models.order import Order, OrderConfirmation
 from app.models.user import RevokedToken
 from app.services.eval_auth_service import cleanup_expired_eval_users
@@ -206,7 +211,7 @@ async def _run_cli(database_url: str, eval_max_age_minutes: int, batch_size: int
         await engine.dispose()
 
 
-def main() -> None:
+def main() -> int:
     settings = get_settings()
     parser = argparse.ArgumentParser(
         description="Safely purge expired confirmations, revoked tokens, and expired eval users."
@@ -218,12 +223,79 @@ def main() -> None:
     )
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--database-url", type=str, default=settings.database_url)
-    args = parser.parse_args()
-    summary = asyncio.run(
-        _run_cli(args.database_url, args.eval_max_age_minutes, args.batch_size)
+    parser.add_argument(
+        "--lock-file",
+        type=str,
+        default=os.environ.get("MAINTENANCE_LOCK_FILE", ""),
+        help="Optional flock path preventing overlapping maintenance runs (O-8).",
     )
-    print(json.dumps(asdict(summary), indent=2))
+    args = parser.parse_args()
+
+    started = time.perf_counter()
+    lock_fh = None
+    if args.lock_file:
+        lock_dir = os.path.dirname(os.path.abspath(args.lock_file))
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
+        lock_fd = os.open(args.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fh = os.fdopen(lock_fd, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            print(
+                json.dumps(
+                    {
+                        "event": "maintenance_cleanup",
+                        "status": "locked",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "duration_seconds": round(time.perf_counter() - started, 4),
+                        "error": "Another maintenance cleanup run is already holding the lock.",
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 4
+
+    try:
+        summary = asyncio.run(
+            _run_cli(args.database_url, args.eval_max_age_minutes, args.batch_size)
+        )
+        duration = round(time.perf_counter() - started, 4)
+        payload = {
+            "event": "maintenance_cleanup",
+            "status": "ok",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": duration,
+            **asdict(summary),
+        }
+        print(json.dumps(payload, sort_keys=True))
+        return 0
+    except Exception as exc:
+        duration = round(time.perf_counter() - started, 4)
+        print(
+            json.dumps(
+                {
+                    "event": "maintenance_cleanup",
+                    "status": "failed",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "duration_seconds": duration,
+                    "error_type": type(exc).__name__,
+                    "error": redact_log_text(str(exc)),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

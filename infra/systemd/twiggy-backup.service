@@ -1,0 +1,20 @@
+[Unit]
+Description=Twiggy Genie Encrypted PostgreSQL Backup (O-3/O-4/O-5)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=twiggy-ops
+Group=twiggy-ops
+UMask=0077
+EnvironmentFile=/etc/twiggy-genie/backup.env
+WorkingDirectory=/opt/twiggy-genie
+ExecStart=/opt/twiggy-genie/infra/scripts/scheduled_backup.sh \
+  --backup-dir /var/backups/twiggy-genie \
+  --lock-file /run/twiggy-genie/backup.lock
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twiggy-backup
+PrivateTmp=true
+NoNewPrivileges=true

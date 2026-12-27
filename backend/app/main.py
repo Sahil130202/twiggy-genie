@@ -6,7 +6,8 @@ import logging
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
+import hmac
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -31,10 +32,12 @@ from app.core.logging import (
 )
 from app.core.rate_limit import (
     AsyncRateLimiter,
+    RateLimiterMetrics,
     RedisSlidingWindowRateLimiter,
     SlidingWindowRateLimiter,
     build_redis_client,
     check_redis_health,
+    collect_redis_telemetry,
 )
 from app.core.security import require_eval_token_header_secret, require_jwt_secret
 from app.mcp_server.middleware import MCPSecurityASGIApp
@@ -103,18 +106,29 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 require_eval_token_header_secret(settings)
 
         rate_limit_backend = settings.effective_rate_limit_backend
+        rate_limiter_metrics = RateLimiterMetrics()
         redis_client = None
         if rate_limit_backend == "redis":
-            if not settings.redis_url.strip():
+            sentinel_nodes = settings.redis_sentinel_node_list
+            if not settings.redis_url.strip() and not sentinel_nodes:
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
-                    message="REDIS_URL must be configured when RATE_LIMIT_BACKEND=redis.",
+                    message="REDIS_URL or REDIS_SENTINEL_NODES must be configured when RATE_LIMIT_BACKEND=redis.",
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             redis_client = build_redis_client(
                 settings.redis_url,
                 socket_timeout_seconds=settings.redis_socket_timeout_seconds,
                 connect_timeout_seconds=settings.redis_connect_timeout_seconds,
+                tls_ca_cert=settings.redis_tls_ca_cert,
+                tls_certfile=settings.redis_tls_certfile,
+                tls_keyfile=settings.redis_tls_keyfile,
+                tls_cert_reqs=settings.redis_tls_cert_reqs,
+                sentinel_nodes=sentinel_nodes or None,
+                sentinel_master_name=settings.redis_sentinel_master_name,
+                sentinel_password=settings.redis_sentinel_password,
+                redis_password=settings.redis_password,
+                redis_db=settings.redis_db,
             )
 
         def _make_limiter(
@@ -128,6 +142,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     window_seconds=window_seconds,
                     failure_mode=settings.rate_limit_redis_failure_mode,
                     fallback_max_keys=settings.rate_limit_local_max_keys,
+                    metrics=rate_limiter_metrics,
                 )
             return SlidingWindowRateLimiter(
                 max_requests=max_requests,
@@ -140,6 +155,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.engine = engine
         app.state.session_factory = build_session_factory(engine)
         app.state.redis_client = redis_client
+        app.state.rate_limiter_metrics = rate_limiter_metrics
         app.state.eval_rate_limiter = _make_limiter(
             "eval",
             settings.eval_token_rate_limit_requests,
@@ -280,22 +296,33 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         redis_required = redis_client is not None
         redis_ok = True
         redis_latency_ms: float | None = None
+        redis_telemetry: dict[str, object] | None = None
         if redis_required:
             redis_ok, redis_latency_ms = await check_redis_health(
                 redis_client,
                 timeout_seconds=app_settings.redis_socket_timeout_seconds,
             )
+            if redis_ok:
+                redis_telemetry = await collect_redis_telemetry(
+                    redis_client,
+                    timeout_seconds=app_settings.redis_socket_timeout_seconds,
+                    warn_ratio=app_settings.redis_memory_pressure_warn_ratio,
+                )
 
         db_info = (
             {"status": "connected", "latency_ms": db_latency_ms}
             if db_ok
             else {"status": "disconnected", "error": "Database readiness check failed."}
         )
-        redis_info = (
+        redis_info: dict[str, object] = (
             {"status": "disabled"}
             if not redis_required
             else (
-                {"status": "connected", "latency_ms": redis_latency_ms}
+                {
+                    "status": "connected",
+                    "latency_ms": redis_latency_ms,
+                    **(redis_telemetry or {}),
+                }
                 if redis_ok
                 else {"status": "disconnected", "error": "Redis readiness check failed."}
             )
@@ -318,6 +345,87 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "database": db_info,
                 "redis": redis_info,
             },
+        )
+
+    @app.get("/metrics", tags=["system"], include_in_schema=False)
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        """Prometheus exposition metrics for Redis memory pressure, evictions & rate-limiter errors (O-2)."""
+        app_settings: Settings = request.app.state.settings
+        required_token = app_settings.metrics_bearer_token.strip()
+        if required_token:
+            auth_header = request.headers.get("authorization", "")
+            expected = f"Bearer {required_token}"
+            if not hmac.compare_digest(auth_header.encode("utf-8"), expected.encode("utf-8")):
+                return PlainTextResponse(
+                    content="Unauthorized\n",
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                )
+
+        rl_metrics: RateLimiterMetrics | None = getattr(
+            request.app.state, "rate_limiter_metrics", None
+        )
+        snap = rl_metrics.snapshot() if rl_metrics is not None else {}
+        lines = [
+            "# HELP twiggy_rate_limiter_requests_allowed_total Total requests allowed by Redis rate limiter.",
+            "# TYPE twiggy_rate_limiter_requests_allowed_total counter",
+            f"twiggy_rate_limiter_requests_allowed_total {snap.get('requests_allowed_total', 0)}",
+            "# HELP twiggy_rate_limiter_requests_rejected_429_total Total HTTP 429 rejections.",
+            "# TYPE twiggy_rate_limiter_requests_rejected_429_total counter",
+            f"twiggy_rate_limiter_requests_rejected_429_total {snap.get('requests_rejected_429_total', 0)}",
+            "# HELP twiggy_rate_limiter_redis_errors_total Total Redis errors encountered by rate limiter.",
+            "# TYPE twiggy_rate_limiter_redis_errors_total counter",
+            f"twiggy_rate_limiter_redis_errors_total {snap.get('redis_errors_total', 0)}",
+            "# HELP twiggy_rate_limiter_fail_closed_503_total Total fail-closed HTTP 503 responses due to Redis errors.",
+            "# TYPE twiggy_rate_limiter_fail_closed_503_total counter",
+            f"twiggy_rate_limiter_fail_closed_503_total {snap.get('fail_closed_503_total', 0)}",
+            "# HELP twiggy_rate_limiter_degraded_fallback_total Total requests handled by degraded local fallback.",
+            "# TYPE twiggy_rate_limiter_degraded_fallback_total counter",
+            f"twiggy_rate_limiter_degraded_fallback_total {snap.get('degraded_fallback_total', 0)}",
+        ]
+
+        redis_client = getattr(request.app.state, "redis_client", None)
+        if redis_client is not None:
+            redis_ok, _ = await check_redis_health(
+                redis_client,
+                timeout_seconds=app_settings.redis_socket_timeout_seconds,
+            )
+            telemetry = (
+                await collect_redis_telemetry(
+                    redis_client,
+                    timeout_seconds=app_settings.redis_socket_timeout_seconds,
+                    warn_ratio=app_settings.redis_memory_pressure_warn_ratio,
+                )
+                if redis_ok
+                else None
+            )
+            lines.extend(
+                [
+                    "# HELP twiggy_redis_up 1 when Redis responds to PING, 0 otherwise.",
+                    "# TYPE twiggy_redis_up gauge",
+                    f"twiggy_redis_up {1 if redis_ok else 0}",
+                ]
+            )
+            if telemetry is not None:
+                lines.extend(
+                    [
+                        "# HELP twiggy_redis_used_memory_bytes Current Redis used_memory in bytes.",
+                        "# TYPE twiggy_redis_used_memory_bytes gauge",
+                        f"twiggy_redis_used_memory_bytes {telemetry['used_memory_bytes']}",
+                        "# HELP twiggy_redis_maxmemory_bytes Configured Redis maxmemory in bytes.",
+                        "# TYPE twiggy_redis_maxmemory_bytes gauge",
+                        f"twiggy_redis_maxmemory_bytes {telemetry['maxmemory_bytes']}",
+                        "# HELP twiggy_redis_memory_utilization_ratio Redis used_memory / maxmemory ratio.",
+                        "# TYPE twiggy_redis_memory_utilization_ratio gauge",
+                        f"twiggy_redis_memory_utilization_ratio {telemetry['memory_utilization_ratio']}",
+                        "# HELP twiggy_redis_evicted_keys_total Total keys evicted by Redis maxmemory policy.",
+                        "# TYPE twiggy_redis_evicted_keys_total counter",
+                        f"twiggy_redis_evicted_keys_total {telemetry['evicted_keys']}",
+                    ]
+                )
+
+        return PlainTextResponse(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @app.get("/health", tags=["system"])

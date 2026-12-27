@@ -33,8 +33,11 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Generated evaluation results & logs
+# Generated evaluation results, backups, Playwright artifacts & logs
 eval/results/
+backups/
+frontend/playwright-report/
+frontend/test-results/
 *.log
 
 # OS & Editors

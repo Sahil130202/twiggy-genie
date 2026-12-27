@@ -2,6 +2,7 @@
 
 from app.agent.providers.anthropic import AnthropicProvider
 from app.agent.providers.base import LLMProvider, LLMProviderError
+from app.agent.providers.e2e_mock import DeterministicE2EMockProvider
 from app.agent.providers.gemini import GeminiProvider
 from app.agent.providers.mock import MockLLMProvider
 from app.agent.providers.openai import OpenAIProvider
@@ -43,6 +44,14 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,
         )
     if provider_name == "mock":
+        if settings.is_production:
+            raise LLMProviderError(
+                provider=provider_name,
+                code="LLM_UNSUPPORTED_PROVIDER",
+                message="LLM_PROVIDER=mock is forbidden in production.",
+            )
+        if settings.e2e_mock_scenario:
+            return DeterministicE2EMockProvider()
         return MockLLMProvider()
 
     supported = ", ".join(sorted(SUPPORTED_LLM_PROVIDERS))

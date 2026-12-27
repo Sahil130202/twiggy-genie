@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Twiggy Genie Retention Maintenance Cleanup hourly (O-8)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=twiggy-maintenance.service
+
+[Install]
+WantedBy=timers.target

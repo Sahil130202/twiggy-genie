@@ -22,11 +22,53 @@ import uuid
 
 from fastapi import Request, status
 from redis.asyncio import Redis
+from redis.asyncio.sentinel import Sentinel
 from redis.exceptions import RedisError
 
 from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
+
+
+class RateLimiterMetrics:
+    """Thread-safe counters for rate-limiter operations, errors, and degraded fallback (O-2)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.requests_allowed_total: int = 0
+        self.requests_rejected_429_total: int = 0
+        self.redis_errors_total: int = 0
+        self.fail_closed_503_total: int = 0
+        self.degraded_fallback_total: int = 0
+        self._namespace_errors: dict[str, int] = {}
+
+    def record_allowed(self) -> None:
+        with self._lock:
+            self.requests_allowed_total += 1
+
+    def record_rejected_429(self) -> None:
+        with self._lock:
+            self.requests_rejected_429_total += 1
+
+    def record_redis_error(self, namespace: str, *, degraded: bool) -> None:
+        with self._lock:
+            self.redis_errors_total += 1
+            self._namespace_errors[namespace] = self._namespace_errors.get(namespace, 0) + 1
+            if degraded:
+                self.degraded_fallback_total += 1
+            else:
+                self.fail_closed_503_total += 1
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "requests_allowed_total": self.requests_allowed_total,
+                "requests_rejected_429_total": self.requests_rejected_429_total,
+                "redis_errors_total": self.redis_errors_total,
+                "fail_closed_503_total": self.fail_closed_503_total,
+                "degraded_fallback_total": self.degraded_fallback_total,
+                "namespace_errors": dict(self._namespace_errors),
+            }
 
 # Atomic sliding-window Lua script using Redis server TIME (immune to worker clock skew).
 # KEYS[1] = sorted-set key
@@ -203,12 +245,14 @@ class RedisSlidingWindowRateLimiter:
         window_seconds: int,
         failure_mode: Literal["fail_closed", "fallback_local"] = "fail_closed",
         fallback_max_keys: int = 10_000,
+        metrics: RateLimiterMetrics | None = None,
     ) -> None:
         self._redis = redis_client
         self._namespace = namespace.strip() or "default"
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self.failure_mode = failure_mode
+        self._metrics = metrics
         self._script = self._redis.register_script(_REDIS_SLIDING_WINDOW_LUA)
         self._fallback = (
             SlidingWindowRateLimiter(
@@ -236,6 +280,8 @@ class RedisSlidingWindowRateLimiter:
             )
         except (RedisError, TimeoutError, asyncio.TimeoutError, OSError) as exc:
             if self.failure_mode == "fallback_local" and self._fallback is not None:
+                if self._metrics is not None:
+                    self._metrics.record_redis_error(self._namespace, degraded=True)
                 logger.warning(
                     "Redis rate limiter unavailable; using degraded per-worker local fallback",
                     extra={
@@ -248,6 +294,8 @@ class RedisSlidingWindowRateLimiter:
                 self._fallback.check_or_raise(key)
                 return
 
+            if self._metrics is not None:
+                self._metrics.record_redis_error(self._namespace, degraded=False)
             logger.error(
                 "Redis rate limiter unavailable; failing closed with 503",
                 extra={
@@ -270,12 +318,16 @@ class RedisSlidingWindowRateLimiter:
             else 1
         )
         if allowed != 1:
+            if self._metrics is not None:
+                self._metrics.record_rejected_429()
             raise AppError(
                 code="RATE_LIMIT_EXCEEDED",
                 message="Rate limit exceeded. Please try again later.",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 headers={"Retry-After": str(retry_after)},
             )
+        if self._metrics is not None:
+            self._metrics.record_allowed()
 
 
 def build_redis_client(
@@ -283,8 +335,60 @@ def build_redis_client(
     *,
     socket_timeout_seconds: float = 1.5,
     connect_timeout_seconds: float = 2.0,
+    tls_ca_cert: str = "",
+    tls_certfile: str = "",
+    tls_keyfile: str = "",
+    tls_cert_reqs: str = "required",
+    sentinel_nodes: list[tuple[str, int]] | None = None,
+    sentinel_master_name: str = "mymaster",
+    sentinel_password: str = "",
+    redis_password: str = "",
+    redis_db: int = 0,
 ) -> Redis:
-    """Create a configured async Redis client with strict socket/connect timeouts."""
+    """Create a configured async Redis client supporting standalone, TLS (`rediss://`), and Sentinel HA (O-2)."""
+    ssl_kwargs: dict[str, object] = {}
+    uses_tls = redis_url.strip().lower().startswith("rediss://") or bool(tls_ca_cert.strip())
+    if uses_tls:
+        ssl_kwargs["ssl_cert_reqs"] = tls_cert_reqs
+        if tls_ca_cert.strip():
+            ssl_kwargs["ssl_ca_certs"] = tls_ca_cert.strip()
+        if tls_certfile.strip():
+            ssl_kwargs["ssl_certfile"] = tls_certfile.strip()
+        if tls_keyfile.strip():
+            ssl_kwargs["ssl_keyfile"] = tls_keyfile.strip()
+
+    if sentinel_nodes:
+        sentinel_kwargs: dict[str, object] = {
+            "socket_timeout": socket_timeout_seconds,
+            "socket_connect_timeout": connect_timeout_seconds,
+        }
+        if sentinel_password.strip():
+            sentinel_kwargs["password"] = sentinel_password.strip()
+        if uses_tls:
+            sentinel_kwargs["ssl"] = True
+            sentinel_kwargs.update(ssl_kwargs)
+
+        master_kwargs: dict[str, object] = {
+            "db": redis_db,
+            "encoding": "utf-8",
+            "decode_responses": True,
+            "socket_timeout": socket_timeout_seconds,
+            "socket_connect_timeout": connect_timeout_seconds,
+            "retry_on_timeout": False,
+        }
+        if redis_password.strip():
+            master_kwargs["password"] = redis_password.strip()
+        if uses_tls:
+            master_kwargs["ssl"] = True
+            master_kwargs.update(ssl_kwargs)
+
+        sentinel = Sentinel(
+            sentinel_nodes,
+            sentinel_kwargs=sentinel_kwargs,
+            **master_kwargs,
+        )
+        return sentinel.master_for(sentinel_master_name)
+
     return Redis.from_url(
         redis_url,
         encoding="utf-8",
@@ -292,7 +396,55 @@ def build_redis_client(
         socket_timeout=socket_timeout_seconds,
         socket_connect_timeout=connect_timeout_seconds,
         retry_on_timeout=False,
+        **ssl_kwargs,
     )
+
+
+async def collect_redis_telemetry(
+    redis_client: Redis,
+    *,
+    timeout_seconds: float = 2.0,
+    warn_ratio: float = 0.80,
+) -> dict[str, object] | None:
+    """Collect Redis memory pressure, maxmemory_policy, and eviction stats (O-2)."""
+    try:
+        mem_info = await asyncio.wait_for(
+            redis_client.info("memory"), timeout=timeout_seconds
+        )
+        stats_info = await asyncio.wait_for(
+            redis_client.info("stats"), timeout=timeout_seconds
+        )
+    except Exception:
+        return None
+
+    used_memory = int(mem_info.get("used_memory", 0) or 0)
+    maxmemory = int(mem_info.get("maxmemory", 0) or 0)
+    policy = str(mem_info.get("maxmemory_policy", "unknown") or "unknown")
+    evicted_keys = int(stats_info.get("evicted_keys", 0) or 0)
+    ratio = round(used_memory / maxmemory, 4) if maxmemory > 0 else 0.0
+    memory_pressure = bool(maxmemory > 0 and ratio >= warn_ratio)
+
+    if memory_pressure:
+        logger.warning(
+            "Redis memory utilization exceeds warning threshold",
+            extra={
+                "event": "redis_memory_pressure",
+                "used_memory_bytes": used_memory,
+                "maxmemory_bytes": maxmemory,
+                "memory_utilization_ratio": ratio,
+                "evicted_keys": evicted_keys,
+                "maxmemory_policy": policy,
+            },
+        )
+
+    return {
+        "used_memory_bytes": used_memory,
+        "maxmemory_bytes": maxmemory,
+        "memory_utilization_ratio": ratio,
+        "maxmemory_policy": policy,
+        "evicted_keys": evicted_keys,
+        "memory_pressure": memory_pressure,
+    }
 
 
 async def check_redis_health(

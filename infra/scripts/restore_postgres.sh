@@ -43,8 +43,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${BACKUP_ENCRYPTION_KEY:-}" ]]; then
-  echo "ERROR: BACKUP_ENCRYPTION_KEY environment variable must be set." >&2
+if [[ -z "${BACKUP_ENCRYPTION_KEY:-}" && -z "${BACKUP_KEYRING_JSON:-}" ]]; then
+  echo "ERROR: BACKUP_ENCRYPTION_KEY or BACKUP_KEYRING_JSON must be set." >&2
   exit 2
 fi
 if [[ -z "${INPUT_PATH}" || ! -f "${INPUT_PATH}" ]]; then

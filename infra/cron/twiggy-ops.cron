@@ -1,0 +1,17 @@
+# ==============================================================================
+# Twiggy Genie — Production Cron Schedule Examples (O-3, O-7, O-8)
+#
+# Install under dedicated non-root `twiggy-ops` user (`/etc/cron.d/twiggy-ops`).
+# Store secrets in chmod 600 `/etc/twiggy-genie/*.env` (never inline in crontab).
+# ==============================================================================
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 1. Encrypted TWIGGYGCM2 PostgreSQL backup + off-site upload every 6 hours (overlap-protected)
+15 */6 * * * twiggy-ops set -a; source /etc/twiggy-genie/backup.env; set +a; /opt/twiggy-genie/infra/scripts/scheduled_backup.sh --backup-dir /var/backups/twiggy-genie --lock-file /run/twiggy-genie/backup.lock >> /var/log/twiggy-genie/backup.jsonl 2>&1
+
+# 2. Automated disposable-DB restore drill daily at 03:30 UTC
+30 3 * * * twiggy-ops set -a; source /etc/twiggy-genie/backup.env; set +a; /opt/twiggy-genie/infra/scripts/restore_drill.sh --backup-dir /var/backups/twiggy-genie >> /var/log/twiggy-genie/restore-drill.jsonl 2>&1
+
+# 3. Retention cleanup (expired confirmations, revoked tokens, expired eval users) hourly
+5 * * * * twiggy-ops set -a; source /etc/twiggy-genie/maintenance.env; set +a; /opt/twiggy-genie/infra/scripts/scheduled_maintenance.sh --lock-file /run/twiggy-genie/maintenance.lock >> /var/log/twiggy-genie/maintenance.jsonl 2>&1

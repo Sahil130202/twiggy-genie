@@ -54,15 +54,26 @@ class Settings(BaseSettings):
     db_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1000, le=300_000)
     db_health_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
-    # Distributed rate limiting (F-09): Redis atomic Lua limiter in production + bounded local fallback
+    # Distributed rate limiting (F-09, O-2): Redis atomic Lua limiter, TLS/Sentinel & bounded local fallback
     rate_limit_backend: Literal["auto", "memory", "redis"] = Field(default="auto")
     redis_url: str = Field(default="")
+    redis_password: str = Field(default="")
+    redis_db: int = Field(default=0, ge=0, le=15)
     redis_socket_timeout_seconds: float = Field(default=1.5, gt=0.0, le=30.0)
     redis_connect_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    redis_tls_ca_cert: str = Field(default="")
+    redis_tls_certfile: str = Field(default="")
+    redis_tls_keyfile: str = Field(default="")
+    redis_tls_cert_reqs: Literal["required", "optional", "none"] = Field(default="required")
+    redis_sentinel_nodes: str = Field(default="")
+    redis_sentinel_master_name: str = Field(default="mymaster")
+    redis_sentinel_password: str = Field(default="")
+    redis_memory_pressure_warn_ratio: float = Field(default=0.80, gt=0.0, le=1.0)
     rate_limit_redis_failure_mode: Literal["fail_closed", "fallback_local"] = Field(
         default="fail_closed"
     )
     rate_limit_local_max_keys: int = Field(default=10_000, ge=10, le=500_000)
+    metrics_bearer_token: str = Field(default="")
 
     cors_origins: str = Field(default="http://localhost:3000")
     dataset_dir: str = Field(default_factory=_default_dataset_dir)
@@ -110,6 +121,7 @@ class Settings(BaseSettings):
 
     # Genie AI agent & configurable LLM providers (Gemini default)
     llm_provider: str = Field(default="gemini")
+    e2e_mock_scenario: bool = Field(default=False)
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-3.5-flash-lite")
     openai_api_key: str = Field(default="")
@@ -144,7 +156,23 @@ class Settings(BaseSettings):
             return "redis"
         if self.rate_limit_backend == "memory":
             return "memory"
-        return "redis" if self.redis_url.strip() else "memory"
+        if self.redis_url.strip() or self.redis_sentinel_nodes.strip():
+            return "redis"
+        return "memory"
+
+    @property
+    def redis_sentinel_node_list(self) -> list[tuple[str, int]]:
+        nodes: list[tuple[str, int]] = []
+        for entry in self.redis_sentinel_nodes.split(","):
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            if ":" in cleaned:
+                host, port_str = cleaned.rsplit(":", 1)
+                nodes.append((host.strip(), int(port_str.strip())))
+            else:
+                nodes.append((cleaned, 26379))
+        return nodes
 
     @property
     def eval_token_endpoint_enabled(self) -> bool:

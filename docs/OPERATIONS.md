@@ -1,6 +1,6 @@
 # Twiggy Genie — Production Operations Runbook
 
-This runbook documents production deployment, probes, distributed rate limiting, retention maintenance, and authenticated encrypted PostgreSQL backup/restore procedures introduced in Wave 2C (**F-09**, **F-19**, **F-24**).
+This runbook documents production deployment, health probes, distributed Redis HA & rate limiting, authenticated encrypted PostgreSQL backup/restore/key-rotation procedures, TLS reverse proxies, and scheduled retention maintenance (**F-09**, **F-19**, **F-24**, **O-2** through **O-8**).
 
 ---
 
@@ -17,89 +17,120 @@ Use [docker-compose.prod.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open
 
 ---
 
-## 2. Health, Liveness & Readiness Probes
+## 2. Health, Readiness & Prometheus Metrics Probes
 
 | Endpoint | Checks | Purpose |
 | :--- | :--- | :--- |
-| `GET /livez` | Process event loop only (no DB or Redis) | Kubernetes/ECS liveness probe — prevents restart loops during transient dependency blips. |
-| `GET /readyz` | PostgreSQL `SELECT 1` + Redis `PING` (when Redis backend enabled) | Load balancer / orchestrator readiness probe — drains traffic (`503`) if PostgreSQL or Redis is unreachable. |
+| `GET /livez` | Process event loop only (no DB or Redis) | Liveness probe — prevents restart loops during transient dependency blips. |
+| `GET /readyz` | PostgreSQL `SELECT 1` + Redis `PING` + memory/eviction telemetry | Readiness probe — drains traffic (`503`) if PostgreSQL or Redis is unreachable. |
 | `GET /health` | PostgreSQL `SELECT 1` | Backward-compatible health check retained from Phase 1. |
+| `GET /metrics` | Prometheus text exposition (guarded by optional `METRICS_BEARER_TOKEN` + proxy CIDR allowlist) | Exposes Redis memory utilization, evictions, availability (`twiggy_redis_up`), and rate-limiter counters/errors. |
 
 ---
 
-## 3. Distributed Rate Limiting (`F-09`)
+## 3. Redis Availability, High Availability & Rate Limiting (`F-09`, `O-2`)
 
-- **Production Backend:** `RATE_LIMIT_BACKEND=redis` using an atomic Lua sliding-window script powered by Redis server `TIME` (`PEXPIRE` automatic TTL, immune to worker clock skew).
-- **Failure Mode (`RATE_LIMIT_REDIS_FAILURE_MODE`):**
-  - `fail_closed` *(production default)*: returns HTTP `503 RATE_LIMITER_UNAVAILABLE` when Redis is unreachable/timed-out/misauthenticated so abuse protection never silently fails open across replicas.
-  - `fallback_local` *(explicit opt-in)*: degrades to bounded per-worker `SlidingWindowRateLimiter` (`max_keys=10,000` LRU + TTL eviction) while emitting structured `degraded_rate_limit_protection` warnings and reporting Redis unhealthy on `/readyz`.
+### Preferred Production Option: Managed Redis HA
+Single-node Redis in [docker-compose.prod.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open/docker-compose.prod.yml) is suitable for staging or single-host deployments, **not** multi-AZ HA production. For production deployments, point `REDIS_URL` (TLS `rediss://`) at a **managed multi-AZ Redis service** (Google Cloud Memorystore for Redis HA, AWS ElastiCache Multi-AZ with Automatic Failover, or Azure Cache for Redis Zone-Redundant):
+- Enable TLS in transit (`rediss://...` + `REDIS_TLS_CA_CERT=/etc/ssl/certs/redis-ca.pem`, `REDIS_TLS_CERT_REQS=required`).
+- For self-hosted HA, configure Redis Sentinel (`REDIS_SENTINEL_NODES=sentinel-1:26379,sentinel-2:26379,sentinel-3:26379`, `REDIS_SENTINEL_MASTER_NAME=mymaster`, `REDIS_SENTINEL_PASSWORD=...`, `REDIS_PASSWORD=...`).
 
----
-
-## 4. PostgreSQL Timeouts & Observability
-
-- **Session Timeouts (configured per connection in `build_async_engine`):**
-  - `statement_timeout=15000` (15 s)
-  - `lock_timeout=5000` (5 s)
-  - `idle_in_transaction_session_timeout=30000` (30 s)
-  - `asyncpg command_timeout=20.0` (20 s)
-- **Request Correlation & Secret Redaction:** Every HTTP/SSE request receives an `X-Request-Id` header propagated into structured JSON logs (`JsonLogFormatter`). JWTs, Bearer tokens, API keys (`AIza...`, `sk-...`), DB/Redis URL credentials, and sensitive extra keys are scrubbed from messages, extras, and exception tracebacks.
+### Memory Eviction Policy (`volatile-ttl`) & Failure Mode (`fail_closed`)
+- Production Redis uses `--maxmemory 256mb --maxmemory-policy volatile-ttl` because every Twiggy rate-limiter key carries an explicit `PEXPIRE` TTL (`window_ms + 1000`). Under transient memory pressure, Redis evicts keys nearest to natural expiry first instead of throwing global OOM errors (`noeviction`) that would lock out all users.
+- **Verified Caveat:** Sustained 100% memory saturation can still shorten active sliding-window buckets if long-lived keys are evicted early. Alerting rules in [alerts.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/monitoring/alerts.yml) fire on `>= 80%` memory utilization (`TwiggyRedisMemoryPressureHigh`), any eviction increase (`TwiggyRedisEvictionsActive`), Redis downtime (`TwiggyRedisDown`), and rate-limiter errors (`TwiggyRateLimiterRedisErrors`, `TwiggyRateLimiterFailClosed503`).
+- Production rate limiting stays **`RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed`** (`503 RATE_LIMITER_UNAVAILABLE`) so real Redis outages never silently fail open.
 
 ---
 
-## 5. Periodic Retention Maintenance
+## 4. TLS Reverse Proxy & Certificate Renewal (`O-6`)
 
-Run on a scheduled cron / job runner (idempotent, batched):
+Reference production configurations are provided in:
+- [nginx.conf](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/proxy/nginx.conf) (TLS 1.2/1.3, HSTS, ACME webroot passthrough, `proxy_buffering off` + `X-Accel-Buffering: no` + 300s read timeout on `/api/chat/stream`, 128 KiB body limit + 120s timeout on `/mcp`, header sanitization stripping untrusted `Forwarded`/`X-Forwarded-Host`, private-CIDR-only `/metrics`).
+- [Caddyfile](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/proxy/Caddyfile) (Automatic ACME HTTPS with TLS 1.2/1.3, `flush_interval -1` on `/api/chat/stream` and `/mcp`, 128 KB body limit on `/mcp` and `/api/chat/stream`, header sanitization, private-CIDR-only `/metrics`).
+
+Set `TRUSTED_PROXY_IPS` in the backend and `TRUST_PROXY_HEADERS=true` in the frontend **only** to the exact proxy IP or CIDR (e.g., `127.0.0.1/32` or the ingress subnet).
+
+### Certificate Renewal Procedures
+- **Caddy (automatic):** Caddy renews Let's Encrypt/ZeroSSL certificates automatically 30 days before expiry with zero reload downtime. Verify with `caddy validate --config /etc/caddy/Caddyfile` and monitor TLS expiry via blackbox exporter.
+- **Nginx + Certbot:** Renew via ACME HTTP-01 webroot (`/.well-known/acme-challenge/` -> `/var/www/certbot`) using a systemd timer or cron running:
+  ```bash
+  certbot renew --webroot -w /var/www/certbot --deploy-hook "nginx -t && systemctl reload nginx"
+  ```
+  Verify dry-run renewal quarterly with `certbot renew --dry-run`.
+
+---
+
+## 5. Encrypted Backups (`TWIGGYGCM2`), Key Escrow & Rotation (`O-3`, `O-4`, `O-5`)
+
+All backups use streaming chunked **AES-256-GCM** (`TWIGGYGCM2` default; full read/verify/decrypt/rekey backward compatibility with `TWIGGYGCM1`). Plaintext dumps are **never** written to disk.
+
+### Format & Header Authentication (`TWIGGYGCM2`)
+- Header embeds `MAGIC ("TWIGGYGCM2")`, authenticated `key_id`, per-archive 16-byte random salt (PBKDF2-HMAC-SHA256 `600,000` iterations), 12-byte base nonce, and chunk size.
+- The **entire serialized header** (including `key_id`) is bound into every chunk's AES-256-GCM AAD (`FULL_HEADER || chunk_index || is_final`). Any 1-bit modification to `key_id`, ciphertext, chunk ordering, or truncation fails authentication immediately.
+
+### Dual-Custody Key Escrow & Recovery
+1. **Generate** a 256-bit passphrase with a unique `key_id` (e.g., `prod-2026-q4`):
+   ```bash
+   openssl rand -base64 48
+   ```
+2. **Primary Storage:** Store active `BACKUP_ENCRYPTION_KEY`, `BACKUP_KEY_ID`, and historical `BACKUP_KEYRING_JSON` (`{"prod-2026-q3":"...","prod-2026-q4":"..."}`) in a cloud KMS/Secret Manager (GCP Secret Manager / AWS Secrets Manager) with IAM audit logging and least-privilege access restricted to the backup/restore service account.
+3. **Offline Dual-Custody Break-Glass Escrow:** Split the recovery passphrase into 2-of-3 Shamir shares (or two sealed halves held by separate Engineering and Security custodians in hardware-encrypted offline vaults) labeled with `key_id` and SHA-256 fingerprint of the passphrase. Never store the key inside the PostgreSQL volume or the same S3/GCS bucket as the encrypted backups.
+
+### Zero-Plaintext Key Rotation (`inspect` & streaming `rekey`)
+```bash
+# 1. Inspect archive metadata without needing keys:
+PYTHONPATH=backend backend/.venv/bin/python -m app.services.backup_crypto inspect \
+  --input /var/backups/twiggy-genie/backup.dump.gcm
+
+# 2. Stream-rekey from old key (or keyring) to a new key_id without writing plaintext to disk:
+export BACKUP_KEYRING_JSON='{"prod-2026-q4":"<old-passphrase>"}'
+export BACKUP_NEW_ENCRYPTION_KEY="<new-passphrase>"
+PYTHONPATH=backend backend/.venv/bin/python -m app.services.backup_crypto rekey \
+  --input /var/backups/twiggy-genie/backup.dump.gcm \
+  --output /var/backups/twiggy-genie/backup_rotated.dump.gcm \
+  --new-key-id prod-2027-q1
+```
+After rotating all retained backups and updating `BACKUP_KEY_ID` + `BACKUP_ENCRYPTION_KEY` in the scheduler environment, verify with `restore_drill.sh` before retiring the old key from `BACKUP_KEYRING_JSON`.
+
+### Scheduled Backups & Off-Site Upload (`O-3`, `O-4`)
+- Install [twiggy-backup.service](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-backup.service) + [twiggy-backup.timer](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-backup.timer) (or [twiggy-ops.cron](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/cron/twiggy-ops.cron)).
+- `scheduled_backup.sh` enforces non-blocking exclusive `flock` overlap protection (exit `4` + structured JSON telemetry on overlap), runs `backup_postgres.sh`, optionally uploads to `OFFSITE_BACKUP_URI` (`s3://bucket/prefix`, `gs://bucket/prefix`, or `file:///mnt/offsite`), verifies SHA-256 + full AES-256-GCM authenticity **after upload**, and prunes old archives while **strictly retaining at least 3 verified backups** and **never pruning local backups if off-site upload failed**.
+
+---
+
+## 6. Automated Restore Drill (`O-7`)
+
+Run daily (or after any key rotation / Alembic migration):
 
 ```bash
-cd backend
-DATABASE_URL="postgresql+asyncpg://..." uv run python -m app.services.maintenance_service \
+export BACKUP_ENCRYPTION_KEY="<passphrase>"   # or BACKUP_KEYRING_JSON
+export PGPASSWORD="<postgres-password>"
+
+# Local latest verified backup:
+./infra/scripts/restore_drill.sh --host 127.0.0.1 --port 5432 --user twiggy --backup-dir /var/backups/twiggy-genie
+
+# Or download latest from off-site storage and verify end-to-end recovery:
+./infra/scripts/restore_drill.sh --host 127.0.0.1 --port 5432 --user twiggy --offsite-uri s3://my-twiggy-backups/prod
+```
+
+Guarantees:
+- Creates a freshly named `twiggy_restore_drill_<timestamp>_<hex>` database; refuses any protected/production database name (`exit 3`).
+- Streams authenticated decryption into `pg_restore` (zero plaintext on disk).
+- Verifies Alembic head (`0005_wave3_db_constraints_and_indexes`), `pg_trgm`, `>= 15` tables, Wave 3B constraints/triggers/indexes, `120` restaurants, and `3,000` dishes.
+- Always drops the temporary database via `trap EXIT` and emits a structured JSON report.
+
+---
+
+## 7. Scheduled Retention Maintenance (`O-8`)
+
+Install [twiggy-maintenance.service](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-maintenance.service) + [twiggy-maintenance.timer](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-maintenance.timer) (hourly):
+
+```bash
+DATABASE_URL="postgresql+asyncpg://..." \
+  ./infra/scripts/scheduled_maintenance.sh \
+  --lock-file /run/twiggy-genie/maintenance.lock \
   --eval-max-age-minutes 120 \
   --batch-size 500
 ```
 
-Safely purges:
-1. Expired `is_eval_user=true` accounts (preserving regular users, unexpired eval users, and `tool_audit_logs` via `ON DELETE SET NULL`).
-2. Expired/invalidated `order_confirmations` not referenced by `orders.confirmation_id` (`NOT EXISTS`).
-3. Expired `revoked_tokens` whose JWT `exp` has already elapsed.
-
----
-
-## 6. Encrypted PostgreSQL Backup & Restore Drill
-
-All backups use streaming chunked **AES-256-GCM** (`TWIGGYGCM1`, PBKDF2-HMAC-SHA256 `600,000` iterations, per-chunk nonce & AAD binding chunk index + final-chunk flag). Plaintext dumps are **never** written to disk.
-
-### Create & Verify an Encrypted Backup
-
-```bash
-export BACKUP_ENCRYPTION_KEY="<strong-passphrase-stored-in-secret-manager>"
-export PGPASSWORD="<postgres-password>"
-
-./infra/scripts/backup_postgres.sh \
-  --host 127.0.0.1 \
-  --port 5432 \
-  --user twiggy \
-  --database twiggy_genie \
-  --output /secure/backups/twiggy_$(date -u +%Y%m%dT%H%M%SZ).dump.gcm
-```
-
-### Restore Drill (Into a Fresh Disposable Database)
-
-```bash
-export BACKUP_ENCRYPTION_KEY="<strong-passphrase>"
-export PGPASSWORD="<postgres-password>"
-
-createdb -h 127.0.0.1 -p 5432 -U twiggy twiggy_restore_drill
-
-./infra/scripts/restore_postgres.sh \
-  --host 127.0.0.1 \
-  --port 5432 \
-  --user twiggy \
-  --target-db twiggy_restore_drill \
-  --input /secure/backups/twiggy_20261226T000000Z.dump.gcm
-```
-
-### Production Destruction Guardrails
-
-- `restore_postgres.sh` **refuses** to target `twiggy_genie`, `postgres`, `*prod*`, `*live*`, or any non-empty database unless **both** `--allow-destructive-restore` AND `--confirm-target-db <exact_db_name>` are explicitly passed.
-- `restore_postgres.sh` verifies all AES-256-GCM authentication tags **before** running `pg_restore`; any wrong key, bit flip, chunk reordering, or truncation aborts immediately with exit code `2`.
+Prevents overlapping runs via exclusive `flock` (`exit 4` on overlap), safely purges expired unreferenced `order_confirmations`, expired `revoked_tokens`, and expired `is_eval_user=true` accounts, and emits structured JSON telemetry (`duration_seconds`, `status`, row counts, zero secrets).

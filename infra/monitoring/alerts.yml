@@ -1,0 +1,57 @@
+# ==============================================================================
+# Twiggy Genie — Production Prometheus Alerting Rules (O-2)
+# Covers Redis memory pressure, evictions, availability & rate-limiter errors.
+# ==============================================================================
+groups:
+  - name: twiggy-genie-redis-and-ratelimit
+    interval: 30s
+    rules:
+      - alert: TwiggyRedisDown
+        expr: twiggy_redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: redis
+        annotations:
+          summary: "Twiggy Genie Redis rate-limit store is unreachable"
+          description: "Redis health check has been 0 for >1m. Production rate limiting is failing closed with HTTP 503."
+
+      - alert: TwiggyRedisMemoryPressureHigh
+        expr: twiggy_redis_maxmemory_bytes > 0 and twiggy_redis_memory_utilization_ratio >= 0.80
+        for: 5m
+        labels:
+          severity: warning
+          component: redis
+        annotations:
+          summary: "Redis memory utilization >= 80% ({{ $value | humanizePercentage }})"
+          description: "Redis is approaching maxmemory; investigate rate-limit key cardinality or increase maxmemory / move to managed Redis HA."
+
+      - alert: TwiggyRedisEvictionsActive
+        expr: increase(twiggy_redis_evicted_keys_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: redis
+        annotations:
+          summary: "Redis volatile-ttl evictions detected ({{ $value }} keys in 5m)"
+          description: "Redis is evicting TTL-bearing keys under memory pressure. Rate-limit windows may shorten prematurely if pressure persists."
+
+      - alert: TwiggyRateLimiterRedisErrors
+        expr: increase(twiggy_rate_limiter_redis_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rate_limiter
+        annotations:
+          summary: "Rate limiter encountered Redis errors ({{ $value }} in 5m)"
+          description: "Check Redis connectivity, TLS certificates, Sentinel failover status, and backend logs."
+
+      - alert: TwiggyRateLimiterFailClosed503
+        expr: increase(twiggy_rate_limiter_fail_closed_503_total[5m]) > 5
+        for: 1m
+        labels:
+          severity: critical
+          component: rate_limiter
+        annotations:
+          summary: "Production rate limiter returning fail-closed HTTP 503 ({{ $value }} in 5m)"
+          description: "Clients are receiving 503 RATE_LIMITER_UNAVAILABLE due to Redis outage."

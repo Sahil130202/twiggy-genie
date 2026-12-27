@@ -397,6 +397,162 @@ async def test_f16_cart_optimistic_version_and_concurrent_restaurant_consistency
     assert final_cart["items"][0]["dish_id"] == expected_dish
 
 
+async def test_f16_concurrent_different_restaurant_inserts_into_initially_empty_cart(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Concurrent inserts from different restaurants into the same initially empty cart never create a mixed-restaurant cart."""
+    await seed_dataset(db_session, DATASET_DIR)
+    token = await _mint_eval_token(api_client, diet="veg", city="Bengaluru")
+    headers = {"Authorization": f"Bearer {token}"}
+    me = (await api_client.get("/api/auth/me", headers=headers)).json()
+    user_id = uuid.UUID(me["id"])
+
+    r001_dish = (
+        await db_session.execute(
+            select(Dish)
+            .where(Dish.restaurant_id == "R001", Dish.veg_type == "veg")
+            .order_by(Dish.id.asc())
+            .limit(1)
+        )
+    ).scalar_one()
+    r085_dish = (
+        await db_session.execute(
+            select(Dish)
+            .where(Dish.restaurant_id == "R085", Dish.veg_type == "veg")
+            .order_by(Dish.id.asc())
+            .limit(1)
+        )
+    ).scalar_one()
+
+    # Verify cart is initially completely empty.
+    initial_cart = (await api_client.get("/api/cart", headers=headers)).json()
+    assert initial_cart["restaurant_id"] is None
+    assert initial_cart["items"] == []
+
+    # Launch 6 concurrent inserts from R001 and R085 (replace_cart=False) into the empty cart.
+    responses = await asyncio.gather(
+        *[
+            api_client.post(
+                "/api/cart/items",
+                json={
+                    "dish_id": r001_dish.id if idx % 2 == 0 else r085_dish.id,
+                    "quantity": 1,
+                    "replace_cart": False,
+                },
+                headers=headers,
+            )
+            for idx in range(6)
+        ]
+    )
+
+    ok_responses = [r for r in responses if r.status_code == 200]
+    conflict_responses = [r for r in responses if r.status_code == 409]
+    assert len(ok_responses) == 3, [r.status_code for r in responses]
+    assert len(conflict_responses) == 3, [r.status_code for r in responses]
+    assert all(
+        r.json()["error"]["code"] == "DIFFERENT_RESTAURANT_IN_CART"
+        for r in conflict_responses
+    )
+
+    # Verify directly in PostgreSQL that all cart_items belong strictly to carts.restaurant_id.
+    db_rows = (
+        await db_session.execute(
+            select(Cart.restaurant_id, Dish.restaurant_id, CartItem.quantity)
+            .select_from(Cart)
+            .join(CartItem, CartItem.cart_id == Cart.id)
+            .join(Dish, Dish.id == CartItem.dish_id)
+            .where(Cart.user_id == user_id)
+        )
+    ).all()
+    assert len(db_rows) == 1
+    cart_rest_id, dish_rest_id, total_qty = db_rows[0]
+    assert cart_rest_id in {"R001", "R085"}
+    assert dish_rest_id == cart_rest_id
+    assert total_qty == 3
+
+
+async def test_f16_two_browser_clients_stale_expected_version_returns_409_conflict(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Two independent browser clients sharing the same cart.version trigger 409 CART_VERSION_CONFLICT for the stale submitter."""
+    await seed_dataset(db_session, DATASET_DIR)
+    token = await _mint_eval_token(api_client, diet="veg", city="Bengaluru")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r001_dish = (
+        await db_session.execute(
+            select(Dish)
+            .where(Dish.restaurant_id == "R001", Dish.veg_type == "veg")
+            .order_by(Dish.id.asc())
+            .limit(1)
+        )
+    ).scalar_one()
+
+    transport_app = api_client._transport.app  # type: ignore[attr-defined]
+    async with (
+        AsyncClient(
+            transport=ASGITransport(app=transport_app),
+            base_url="http://browser-tab-a",
+            headers=headers,
+        ) as browser_a,
+        AsyncClient(
+            transport=ASGITransport(app=transport_app),
+            base_url="http://browser-tab-b",
+            headers=headers,
+        ) as browser_b,
+    ):
+        # Seed initial item so both tabs observe the exact same cart.version.
+        seed_res = await browser_a.post(
+            "/api/cart/items",
+            json={"dish_id": r001_dish.id, "quantity": 1},
+        )
+        assert seed_res.status_code == 200
+
+        cart_a = (await browser_a.get("/api/cart")).json()
+        cart_b = (await browser_b.get("/api/cart")).json()
+        assert cart_a["version"] == cart_b["version"]
+        shared_version = cart_a["version"]
+
+        # 1. Sequential stale check: Tab A updates with shared_version -> 200; Tab B submits same shared_version -> 409.
+        res_a = await browser_a.patch(
+            f"/api/cart/items/{r001_dish.id}",
+            json={"quantity": 2, "expected_version": shared_version},
+        )
+        assert res_a.status_code == 200
+        new_version = res_a.json()["version"]
+        assert new_version == shared_version + 1
+
+        res_b = await browser_b.patch(
+            f"/api/cart/items/{r001_dish.id}",
+            json={"quantity": 4, "expected_version": shared_version},
+        )
+        assert res_b.status_code == 409
+        assert res_b.json()["error"]["code"] == "CART_VERSION_CONFLICT"
+
+        # Cart remains at Tab A's quantity (2), untouched by Tab B's stale request.
+        check_cart = (await browser_a.get("/api/cart")).json()
+        assert check_cart["version"] == new_version
+        assert check_cart["items"][0]["quantity"] == 2
+
+        # 2. Simultaneous race check: both tabs race with the same fresh expected_version -> exactly one 200, one 409.
+        race_a, race_b = await asyncio.gather(
+            browser_a.patch(
+                f"/api/cart/items/{r001_dish.id}",
+                json={"quantity": 3, "expected_version": new_version},
+            ),
+            browser_b.patch(
+                f"/api/cart/items/{r001_dish.id}",
+                json={"quantity": 5, "expected_version": new_version},
+            ),
+        )
+        statuses = sorted([race_a.status_code, race_b.status_code])
+        assert statuses == [200, 409]
+        loser = race_a if race_a.status_code == 409 else race_b
+        assert loser.json()["error"]["code"] == "CART_VERSION_CONFLICT"
+
+
 # ==============================================================================
 # F-17: Conversation updated_at & Value-Level Telemetry Sanitisation
 # ==============================================================================

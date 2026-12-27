@@ -1,0 +1,21 @@
+[Unit]
+Description=Twiggy Genie Retention Maintenance Cleanup (O-8)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=twiggy-ops
+Group=twiggy-ops
+UMask=0077
+EnvironmentFile=/etc/twiggy-genie/maintenance.env
+WorkingDirectory=/opt/twiggy-genie
+ExecStart=/opt/twiggy-genie/infra/scripts/scheduled_maintenance.sh \
+  --lock-file /run/twiggy-genie/maintenance.lock \
+  --eval-max-age-minutes 120 \
+  --batch-size 500
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twiggy-maintenance
+PrivateTmp=true
+NoNewPrivileges=true
