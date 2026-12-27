@@ -53,17 +53,45 @@ async def _has_column(engine: AsyncEngine, table: str, column: str) -> bool:
         return res.scalar_one_or_none() == 1
 
 
+async def _has_constraint(engine: AsyncEngine, constraint_name: str) -> bool:
+    async with engine.connect() as conn:
+        res = await conn.execute(
+            text("SELECT 1 FROM pg_constraint WHERE conname = :c"),
+            {"c": constraint_name},
+        )
+        return res.scalar_one_or_none() == 1
+
+
+async def _has_index(engine: AsyncEngine, index_name: str) -> bool:
+    async with engine.connect() as conn:
+        res = await conn.execute(
+            text("SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = :i"),
+            {"i": index_name},
+        )
+        return res.scalar_one_or_none() == 1
+
+
 async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     db_engine: AsyncEngine,
     test_db_url: str,
 ) -> None:
-    """Verify downgrade steps clean additive migrations and re-upgrade restores full schema."""
-    # Start at head (0004) -> verify all core tables, revoked_tokens, pg_trgm, and gate state exist.
+    """Verify downgrade steps clean additive migrations (0005 -> 0004 -> 0003 -> 0002 -> base) and re-upgrade restores full schema."""
+    # Start at head (0005) -> verify tables, revoked_tokens, pg_trgm, gate state, and Wave 3B constraints/indexes.
     tables_at_head = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_at_head)
     assert "revoked_tokens" in tables_at_head
     assert await _has_pg_trgm(db_engine)
     assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
+    assert await _has_constraint(db_engine, "uq_order_status_events_order_id_status")
+    assert await _has_constraint(db_engine, "ck_orders_grand_total_arithmetic")
+    assert await _has_index(db_engine, "ix_restaurants_city_open_lower_cuisine")
+
+    # Downgrade one revision (0005 -> 0004) and verify Wave 3B constraints/indexes dropped cleanly.
+    run_alembic(["downgrade", "-1"], test_db_url)
+    assert not await _has_constraint(db_engine, "uq_order_status_events_order_id_status")
+    assert not await _has_constraint(db_engine, "ck_orders_grand_total_arithmetic")
+    assert not await _has_index(db_engine, "ix_restaurants_city_open_lower_cuisine")
+    assert "revoked_tokens" in await _public_tables(db_engine)
 
     # Downgrade one revision (0004 -> 0003) and verify revoked_tokens dropped cleanly.
     run_alembic(["downgrade", "-1"], test_db_url)
@@ -86,13 +114,16 @@ async def test_alembic_upgrade_downgrade_reupgrade_cycle(
     assert "revoked_tokens" not in tables_after_downgrade
     assert not await _has_pg_trgm(db_engine)
 
-    # Upgrade back to head cleanly.
+    # Upgrade back to head (0005) cleanly.
     run_alembic(["upgrade", "head"], test_db_url)
     tables_reupgraded = await _public_tables(db_engine)
     assert EXPECTED_TABLES.issubset(tables_reupgraded)
     assert "revoked_tokens" in tables_reupgraded
     assert await _has_pg_trgm(db_engine)
     assert await _has_column(db_engine, "conversations", "confirmation_gate_state")
+    assert await _has_constraint(db_engine, "uq_order_status_events_order_id_status")
+    assert await _has_constraint(db_engine, "ck_orders_grand_total_arithmetic")
+    assert await _has_index(db_engine, "ix_restaurants_city_open_lower_cuisine")
 
     # Re-running upgrade head when already at head must be a clean no-op.
     run_alembic(["upgrade", "head"], test_db_url)

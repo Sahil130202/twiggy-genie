@@ -42,6 +42,11 @@ class User(Base):
         ),
         Index("ix_users_city", "city"),
         Index("ix_users_is_eval_user", "is_eval_user"),
+        Index(
+            "ix_users_eval_created_at",
+            "created_at",
+            postgresql_where=text("is_eval_user = true"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

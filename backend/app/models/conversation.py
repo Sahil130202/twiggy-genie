@@ -30,6 +30,12 @@ class Conversation(Base):
             name="active_max_total_positive",
         ),
         Index("ix_conversations_user_id", "user_id"),
+        Index(
+            "ix_conversations_user_updated",
+            "user_id",
+            text("updated_at DESC"),
+            text("id DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

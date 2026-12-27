@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -31,6 +32,7 @@ from app.agent.providers.base import (
 from app.agent.sanitizer import CatalogDataFramer
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.logging import redact_log_text
 from app.mcp_server.audit import sanitize_tool_args
 from app.models.conversation import Conversation, ConversationMessage, ToolAuditLog
 from app.models.order import OrderConfirmation
@@ -638,6 +640,41 @@ def _gate_state_confirmation_payload(gate_state: dict[str, Any]) -> dict[str, An
     }
 
 
+def _sanitize_persisted_tool_content(raw_text: str) -> str:
+    """Strip internal hashes and scrub secrets before storing tool payloads in message history (F-17)."""
+    try:
+        parsed = json.loads(raw_text)
+    except (ValueError, TypeError):
+        return redact_log_text(raw_text)
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                k: _clean(v)
+                for k, v in node.items()
+                if str(k).lower() not in {"cart_snapshot_hash", "snapshot_hash"}
+            }
+        if isinstance(node, list):
+            return [_clean(item) for item in node]
+        if isinstance(node, str):
+            return redact_log_text(node)
+        return node
+
+    return json.dumps(_clean(parsed), ensure_ascii=True)
+
+
+async def _touch_conversation_updated_at(
+    session: AsyncSession,
+    conversation_id: uuid.UUID,
+) -> None:
+    """Advance `conversations.updated_at` whenever messages are persisted (F-17)."""
+    await session.execute(
+        update(Conversation)
+        .where(Conversation.id == conversation_id)
+        .values(updated_at=datetime.now(timezone.utc))
+    )
+
+
 async def _record_agent_audit(
     *,
     session_factory: async_sessionmaker[AsyncSession],
@@ -826,6 +863,7 @@ class GenieOrchestrator:
                     message_metadata={},
                 )
             )
+            conv.updated_at = datetime.now(timezone.utc)
 
             # Evaluate pending F-11 allergen persistence consent strictly separately from order confirmation.
             gate_state_before = (
@@ -967,6 +1005,7 @@ class GenieOrchestrator:
                             },
                         )
                     )
+                    conv.updated_at = datetime.now(timezone.utc)
                     await db.commit()
                 await _record_agent_audit(
                     session_factory=self._session_factory,
@@ -991,6 +1030,7 @@ class GenieOrchestrator:
                             },
                         )
                     )
+                    await _touch_conversation_updated_at(db, conversation_id)
                     await db.commit()
                 if allergen_consent_reason == "allergen_consent_declined":
                     await _record_agent_audit(
@@ -1039,6 +1079,7 @@ class GenieOrchestrator:
                         },
                     )
                 )
+                await _touch_conversation_updated_at(db, conversation_id)
                 await db.commit()
 
             for chunk in _chunk_text(clarification_msg):
@@ -1612,7 +1653,9 @@ class GenieOrchestrator:
                                     conversation_id=conversation_id,
                                     turn_id=turn_id,
                                     role="tool",
-                                    content=mcp_result.raw_text,
+                                    content=_sanitize_persisted_tool_content(
+                                        mcp_result.raw_text
+                                    ),
                                     message_metadata={
                                         "tool_call_id": call.id,
                                         "tool_name": call.name,
@@ -1624,6 +1667,7 @@ class GenieOrchestrator:
                                     },
                                 )
                             )
+                            conv.updated_at = datetime.now(timezone.utc)
                             await db.commit()
 
                         yield SSEEvent(
@@ -1792,6 +1836,7 @@ class GenieOrchestrator:
                             },
                         )
                     )
+                    await _touch_conversation_updated_at(db, conversation_id)
                     await db.commit()
 
                 if newly_prompted_allergens:

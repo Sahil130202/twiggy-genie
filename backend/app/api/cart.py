@@ -62,6 +62,7 @@ async def remove_incompatible_cart_items_endpoint(
         session,
         current_user,
         conversation_id=payload.conversation_id,
+        expected_version=payload.expected_version,
         high_value_threshold_inr=settings.high_value_threshold_inr,
     )
 
@@ -118,12 +119,14 @@ async def remove_cart_item_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
+    expected_version: int | None = Query(default=None, ge=1),
 ) -> CartResponse:
     """Remove a single dish from the authenticated user's cart."""
     return await remove_cart_item(
         session,
         current_user,
         dish_id,
+        expected_version=expected_version,
         high_value_threshold_inr=settings.high_value_threshold_inr,
     )
 
@@ -137,10 +140,12 @@ async def clear_cart_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
+    expected_version: int | None = Query(default=None, ge=1),
 ) -> CartResponse:
     """Remove all items from the authenticated user's cart."""
     return await clear_cart(
         session,
         current_user,
+        expected_version=expected_version,
         high_value_threshold_inr=settings.high_value_threshold_inr,
     )

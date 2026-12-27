@@ -13,6 +13,7 @@ from app.agent.confirmation_gate import ConfirmationGate
 from app.agent.constraint_tracker import ConstraintTracker
 from app.api.deps import CurrentUserDep, DbSessionDep
 from app.core.errors import AppError
+from app.core.logging import redact_log_text
 from app.mcp_server.audit import sanitize_tool_args
 from app.models.conversation import Conversation, ConversationMessage, ToolAuditLog
 from app.models.order import OrderConfirmation
@@ -222,17 +223,28 @@ def _to_conversation_response(
 
 
 def _strip_internal_tool_content_fields(role: str, content: str) -> str:
-    """Never expose `cart_snapshot_hash` in persisted tool message history (F-15)."""
+    """Never expose `cart_snapshot_hash` or secrets in persisted tool message history (F-15, F-17)."""
     if role != "tool":
         return content
     try:
         parsed = json.loads(content)
     except (ValueError, TypeError):
-        return content
-    if isinstance(parsed, dict) and "cart_snapshot_hash" in parsed:
-        cleaned = {k: v for k, v in parsed.items() if k != "cart_snapshot_hash"}
-        return json.dumps(cleaned, ensure_ascii=True)
-    return content
+        return redact_log_text(content)
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                k: _clean(v)
+                for k, v in node.items()
+                if str(k).lower() not in {"cart_snapshot_hash", "snapshot_hash"}
+            }
+        if isinstance(node, list):
+            return [_clean(item) for item in node]
+        if isinstance(node, str):
+            return redact_log_text(node)
+        return node
+
+    return json.dumps(_clean(parsed), ensure_ascii=True)
 
 
 def _to_message_response(msg: ConversationMessage) -> ConversationMessageResponse:

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.models.user import User
 from app.services.lifecycle_service import ClockFn
 
 
@@ -24,6 +25,7 @@ class MCPRequestContext:
     user_id: uuid.UUID
     session_factory: async_sessionmaker[AsyncSession]
     settings: Settings
+    user: User | None = None
     clock: ClockFn | None = None
     conversation_id: uuid.UUID | None = None
 

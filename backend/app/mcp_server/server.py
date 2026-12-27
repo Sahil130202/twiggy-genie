@@ -451,17 +451,19 @@ def create_mcp_server() -> Server:
         result: types.CallToolResult
         try:
             async with ctx.session_factory() as session:
-                live_user = (
-                    await session.execute(
-                        select(User).where(User.id == ctx.user_id)
-                    )
-                ).scalar_one_or_none()
+                live_user = ctx.user
                 if live_user is None:
-                    raise AppError(
-                        code="UNAUTHORIZED",
-                        message="Invalid or expired authentication token.",
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                    )
+                    live_user = (
+                        await session.execute(
+                            select(User).where(User.id == ctx.user_id)
+                        )
+                    ).scalar_one_or_none()
+                    if live_user is None:
+                        raise AppError(
+                            code="UNAUTHORIZED",
+                            message="Invalid or expired authentication token.",
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                        )
                 domain_response = await spec.handler(
                     session,
                     live_user,

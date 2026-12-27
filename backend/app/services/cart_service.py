@@ -50,11 +50,35 @@ REASON_RESTAURANT_CLOSED = "RESTAURANT_CLOSED"
 REASON_DISH_UNAVAILABLE = "DISH_UNAVAILABLE"
 REASON_DIFFERENT_RESTAURANT_IN_CART = "DIFFERENT_RESTAURANT_IN_CART"
 REASON_CART_CONTAINS_INCOMPATIBLE_ITEMS = "CART_CONTAINS_INCOMPATIBLE_ITEMS"
+REASON_CART_VERSION_CONFLICT = "CART_VERSION_CONFLICT"
 REASON_REQUEST_BUDGET_EXCEEDED = "REQUEST_BUDGET_EXCEEDED"
 REASON_QUANTITY_LIMIT_EXCEEDED = "QUANTITY_LIMIT_EXCEEDED"
 
 DEMO_DELIVERY_FEE_INR = 0
 DEMO_TAX_INR = 0
+
+
+def _assert_expected_cart_version(
+    cart: Cart | None,
+    expected_version: int | None,
+) -> None:
+    """Enforce optional optimistic concurrency check against `Cart.version` (F-16)."""
+    if expected_version is None:
+        return
+    current_version = cart.version if cart is not None else 0
+    if current_version != expected_version:
+        raise AppError(
+            code=REASON_CART_VERSION_CONFLICT,
+            message=(
+                f"Cart version mismatch (expected {expected_version}, current {current_version}). "
+                "Refresh your cart and retry."
+            ),
+            status_code=status.HTTP_409_CONFLICT,
+            details={
+                "expected_version": expected_version,
+                "current_version": current_version,
+            },
+        )
 
 
 async def _lock_and_reload_user(session: AsyncSession, user_id: uuid.UUID) -> User:
@@ -344,44 +368,17 @@ async def get_cart(
     high_value_threshold_inr: int = 2000,
 ) -> CartResponse:
     """Read the authenticated user's cart with live DB prices and safety revalidation (O(1) queries)."""
-    if conversation_id is not None:
-        conv_constraints = await resolve_conversation_constraints(
-            session,
-            user,
-            conversation_id=conversation_id,
-            fallback_to_latest=False,
-        )
-        effective_user = conv_constraints.effective_user
-        cart = (
-            await session.execute(select(Cart).where(Cart.user_id == user.id))
-        ).scalar_one_or_none()
-    else:
-        latest_unsupported_subq = (
-            select(Conversation.active_unsupported_allergens)
-            .where(Conversation.user_id == User.id)
-            .order_by(
-                Conversation.updated_at.desc(),
-                Conversation.created_at.desc(),
-                Conversation.id.desc(),
-            )
-            .limit(1)
-            .scalar_subquery()
-        )
-        row = (
-            await session.execute(
-                select(Cart, latest_unsupported_subq)
-                .select_from(User)
-                .outerjoin(Cart, Cart.user_id == User.id)
-                .where(User.id == user.id)
-            )
-        ).one_or_none()
-        cart = row[0] if row is not None else None
-        conv_unsupported = list(row[1] or []) if row is not None and row[1] else []
-        effective_user = build_effective_safety_user(user, conv_unsupported)
-
+    conv_constraints = await resolve_conversation_constraints(
+        session,
+        user,
+        conversation_id=conversation_id,
+    )
+    cart = (
+        await session.execute(select(Cart).where(Cart.user_id == user.id))
+    ).scalar_one_or_none()
     return await _hydrate_cart_response(
         session,
-        effective_user,  # type: ignore[arg-type]
+        conv_constraints.effective_user,  # type: ignore[arg-type]
         cart,
         high_value_threshold_inr=high_value_threshold_inr,
     )
@@ -394,12 +391,11 @@ async def _resolve_server_conversation_constraints(
     conversation_id: uuid.UUID | None,
     client_max_total_inr: int | None,
 ) -> tuple[int | None, list[str]]:
-    """Resolve authoritative persisted spending cap & unsupported allergens from PostgreSQL (F-11, F-12)."""
+    """Resolve authoritative persisted spending cap & unsupported allergens from explicit conversation."""
     resolved = await resolve_conversation_constraints(
         session,
         user,
         conversation_id=conversation_id,
-        fallback_to_latest=True,
     )
     server_cap = resolved.active_max_total_inr
     conv_unsupported = list(resolved.conversation_unsupported_allergens)
@@ -452,7 +448,12 @@ async def add_cart_item(
             locked_user, dish, restaurant, conv_unsupported
         )
 
-        cart = await _get_or_create_locked_cart(session, locked_user.id)
+        cart = await _get_locked_cart(session, locked_user.id)
+        _assert_expected_cart_version(cart, payload.expected_version)
+        if cart is None:
+            cart = Cart(user_id=locked_user.id, restaurant_id=None, version=1)
+            session.add(cart)
+            await session.flush()
         existing_items = await _get_locked_cart_items(session, cart.id)
 
         # Determine single-restaurant compatibility & prospective state.
@@ -486,6 +487,7 @@ async def add_cart_item(
                 await session.flush()
 
             cart.restaurant_id = restaurant.id
+            await session.flush()
             session.add(
                 CartItem(
                     cart_id=cart.id,
@@ -573,7 +575,9 @@ async def add_cart_item(
             )
             _enforce_request_max_total(prospective_total_inr, effective_max_total_inr)
 
-            cart.restaurant_id = restaurant.id
+            if cart.restaurant_id != restaurant.id:
+                cart.restaurant_id = restaurant.id
+                await session.flush()
             if existing_target is not None:
                 existing_target.quantity = new_target_qty
                 existing_target.updated_at = datetime.now(timezone.utc)
@@ -623,6 +627,7 @@ async def update_cart_item_quantity(
         )
         effective_user = build_effective_safety_user(locked_user, conv_unsupported)
         cart = await _get_locked_cart(session, locked_user.id)
+        _assert_expected_cart_version(cart, payload.expected_version)
         if cart is None:
             raise AppError(
                 code="RESOURCE_NOT_FOUND",
@@ -688,6 +693,7 @@ async def remove_incompatible_cart_items(
     user: User,
     *,
     conversation_id: uuid.UUID | None = None,
+    expected_version: int | None = None,
     high_value_threshold_inr: int = 2000,
 ) -> CartResponse:
     """Atomically remove all cart items that fail live safety or availability checks (F-10).
@@ -704,7 +710,6 @@ async def remove_incompatible_cart_items(
             session,
             locked_user,
             conversation_id=conversation_id,
-            fallback_to_latest=True,
         )
         # Snapshot plain safety user view so a no-op rollback never expires attributes.
         effective_user = SimpleNamespace(
@@ -717,6 +722,7 @@ async def remove_incompatible_cart_items(
             max_spice_level=locked_user.max_spice_level,
         )
         cart = await _get_locked_cart(session, user_id)
+        _assert_expected_cart_version(cart, expected_version)
 
         if cart is not None:
             existing_items = await _get_locked_cart_items(session, cart.id)
@@ -755,6 +761,7 @@ async def remove_incompatible_cart_items(
                         remaining_count += 1
 
                 if removed_any:
+                    await session.flush()
                     if remaining_count == 0:
                         cart.restaurant_id = None
                     cart.version += 1
@@ -792,12 +799,14 @@ async def remove_cart_item(
     user: User,
     dish_id: str,
     *,
+    expected_version: int | None = None,
     high_value_threshold_inr: int = 2000,
 ) -> CartResponse:
     """Remove a single dish from the authenticated user's cart and invalidate confirmations."""
     try:
         locked_user = await _lock_and_reload_user(session, user.id)
         cart = await _get_locked_cart(session, locked_user.id)
+        _assert_expected_cart_version(cart, expected_version)
         if cart is None:
             raise AppError(
                 code="RESOURCE_NOT_FOUND",
@@ -817,6 +826,7 @@ async def remove_cart_item(
             )
 
         await session.delete(target_item)
+        await session.flush()
         if len(existing_items) == 1:
             cart.restaurant_id = None
         cart.version += 1
@@ -839,12 +849,14 @@ async def clear_cart(
     session: AsyncSession,
     user: User,
     *,
+    expected_version: int | None = None,
     high_value_threshold_inr: int = 2000,
 ) -> CartResponse:
     """Clear all items from the authenticated user's cart and invalidate confirmations."""
     try:
         locked_user = await _lock_and_reload_user(session, user.id)
         cart = await _get_locked_cart(session, locked_user.id)
+        _assert_expected_cart_version(cart, expected_version)
         if cart is not None:
             await session.execute(
                 delete(CartItem)

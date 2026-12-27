@@ -23,6 +23,9 @@ class Cart(Base):
     """Single active restaurant-scoped cart per user."""
 
     __tablename__ = "carts"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="version_positive"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

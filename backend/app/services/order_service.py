@@ -382,7 +382,6 @@ async def preview_order(
             session,
             locked_user,
             conversation_id=payload.conversation_id,
-            fallback_to_latest=True,
         )
         effective_user = conv_constraints.effective_user
         effective_unsupported = list(conv_constraints.effective_unsupported_allergens)
@@ -809,7 +808,8 @@ async def place_order(
                 ),
             )
 
-        # Resolve active conversation unsupported allergens (explicit payload, preview-linked, or latest) (F-11).
+        # Resolve active conversation unsupported allergens strictly from explicit
+        # `payload.conversation_id` or the conversation bound to this preview snapshot (never latest fallback).
         preview_conv_id: uuid.UUID | None = None
         if isinstance(confirmation.snapshot_payload, dict):
             raw_pcid = confirmation.snapshot_payload.get("conversation_id")
@@ -825,7 +825,6 @@ async def place_order(
                 session,
                 locked_user,
                 conversation_id=payload.conversation_id,
-                fallback_to_latest=False,
             )
             merged_conv_unsupported.update(req_constraints.conversation_unsupported_allergens)
         if preview_conv_id is not None and preview_conv_id != payload.conversation_id:
@@ -834,23 +833,12 @@ async def place_order(
                     session,
                     locked_user,
                     conversation_id=preview_conv_id,
-                    fallback_to_latest=False,
                 )
                 merged_conv_unsupported.update(
                     prev_constraints.conversation_unsupported_allergens
                 )
             except AppError:
                 pass
-        if payload.conversation_id is None and preview_conv_id is None:
-            latest_constraints = await resolve_conversation_constraints(
-                session,
-                locked_user,
-                conversation_id=None,
-                fallback_to_latest=True,
-            )
-            merged_conv_unsupported.update(
-                latest_constraints.conversation_unsupported_allergens
-            )
 
         effective_unsupported = sorted(
             set(locked_user.unsupported_allergens or []) | merged_conv_unsupported

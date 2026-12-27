@@ -32,12 +32,30 @@ class Restaurant(Base):
         CheckConstraint("rating BETWEEN 0.0 AND 5.0", name="rating_range"),
         CheckConstraint("price_band BETWEEN 1 AND 4", name="price_band_range"),
         Index("ix_restaurants_city_open_cuisine", "city", "is_open", "cuisine"),
+        Index(
+            "ix_restaurants_city_open_lower_cuisine",
+            "city",
+            "is_open",
+            text("lower(cuisine)"),
+        ),
         Index("ix_restaurants_rating", "rating"),
         Index(
             "ix_restaurants_name_trgm",
             "name",
             postgresql_using="gin",
             postgresql_ops={"name": "gin_trgm_ops"},
+        ),
+        Index(
+            "ix_restaurants_description_trgm",
+            "description",
+            postgresql_using="gin",
+            postgresql_ops={"description": "gin_trgm_ops"},
+        ),
+        Index(
+            "ix_restaurants_cuisine_trgm",
+            "cuisine",
+            postgresql_using="gin",
+            postgresql_ops={"cuisine": "gin_trgm_ops"},
         ),
     )
 

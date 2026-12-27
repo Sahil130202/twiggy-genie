@@ -159,18 +159,63 @@ class MCPSecurityASGIApp:
             )
             return
 
-        # 2. Live PostgreSQL User existence & non-revocation check (rejects deleted users & logged-out tokens).
-        async with session_factory() as auth_session:
-            user_id = (
-                await auth_session.execute(
-                    select(User.id)
-                    .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
-                    .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
+        # Parse optional conversation header before consolidated DB lookup (F-20, F-11).
+        candidate_cid: uuid.UUID | None = None
+        raw_conv_header = _get_header(scope, b"x-twiggy-conversation-id")
+        if raw_conv_header and raw_conv_header.strip():
+            try:
+                candidate_cid = uuid.UUID(raw_conv_header.strip())
+            except ValueError:
+                await _send_json_error(
+                    scope,
+                    receive,
+                    send,
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="INVALID_CONVERSATION_ID",
+                    message="Invalid X-Twiggy-Conversation-Id header.",
                 )
-            ).scalar_one_or_none()
+                return
+
+        # 2. Consolidated single-session, single-query live User + non-revocation + optional owned Conversation check (F-20).
+        live_user: User | None = None
+        verified_conversation_id: uuid.UUID | None = None
+        async with session_factory() as auth_session:
+            if candidate_cid is not None:
+                row = (
+                    await auth_session.execute(
+                        select(User, Conversation.id)
+                        .select_from(User)
+                        .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
+                        .outerjoin(
+                            Conversation,
+                            (Conversation.id == candidate_cid)
+                            & (Conversation.user_id == User.id),
+                        )
+                        .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
+                    )
+                ).one_or_none()
+                if row is not None:
+                    live_user = row[0]
+                    verified_conversation_id = row[1]
+            else:
+                live_user = (
+                    await auth_session.execute(
+                        select(User)
+                        .select_from(User)
+                        .outerjoin(RevokedToken, RevokedToken.jti == claims.jti)
+                        .where(User.id == claims.user_id, RevokedToken.jti.is_(None))
+                    )
+                ).scalar_one_or_none()
+
+            if live_user is not None:
+                user_id = live_user.id
+                # Detach populated ORM instance BEFORE rollback so attributes stay readable without DB hits.
+                auth_session.expunge(live_user)
+            else:
+                user_id = None
             await auth_session.rollback()
 
-        if user_id is None:
+        if live_user is None or user_id is None:
             try:
                 await rate_limiter.check_or_raise_async(f"mcp:unauth:ip:{client_ip}")
             except AppError as rl_exc:
@@ -209,6 +254,18 @@ class MCPSecurityASGIApp:
                 message=exc.message,
                 details=exc.details,
                 headers=exc.headers,
+            )
+            return
+
+        # Reject cross-user or nonexistent explicit conversation context cleanly (F-11).
+        if candidate_cid is not None and verified_conversation_id is None:
+            await _send_json_error(
+                scope,
+                receive,
+                send,
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="RESOURCE_NOT_FOUND",
+                message="Conversation not found.",
             )
             return
 
@@ -315,30 +372,10 @@ class MCPSecurityASGIApp:
 
             effective_receive = _replay_receive
 
-        # 6. Optional verified conversation_id header for agent-originated MCP audit linkage.
-        verified_conversation_id: uuid.UUID | None = None
-        raw_conv_header = _get_header(scope, b"x-twiggy-conversation-id")
-        if raw_conv_header:
-            try:
-                candidate_cid = uuid.UUID(raw_conv_header.strip())
-            except ValueError:
-                candidate_cid = None
-            if candidate_cid is not None:
-                async with session_factory() as conv_session:
-                    owned_cid = (
-                        await conv_session.execute(
-                            select(Conversation.id).where(
-                                Conversation.id == candidate_cid,
-                                Conversation.user_id == user_id,
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    await conv_session.rollback()
-                    verified_conversation_id = owned_cid
-
-        # 7. Bind request-scoped ContextVar and guarantee reset in finally.
+        # 6. Bind request-scoped ContextVar (with consolidated authenticated User & verified conversation) and guarantee reset in finally.
         ctx = MCPRequestContext(
             user_id=user_id,
+            user=live_user,
             session_factory=session_factory,
             settings=settings,
             clock=getattr(self._app.state, "clock", None),

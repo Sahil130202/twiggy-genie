@@ -237,28 +237,40 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
             assert conv_a_state["pending_allergen_consent"]["status"] == "PENDING_CONSENT"
             assert conv_a_state["pending_allergen_consent"]["pending_allergens"] == ["fish"]
 
-            # 2. Direct REST bypass attempts (with AND without conversation_id) MUST fail closed!
-            rest_menu_bypass = await client.get(
+            # 2. REST with Conversation A's ID enforces A's temporary restriction; standalone REST without conversation_id uses permanent profile only (F-11 follow-up).
+            rest_menu_with_a = await client.get(
+                f"/api/restaurants/{fish_fry.restaurant_id}/menu",
+                params={"conversation_id": conv_a},
+                headers=h1,
+            )
+            assert rest_menu_with_a.status_code == 200
+            fish_menu_entry_a = next(
+                d for d in rest_menu_with_a.json()["dishes"] if d["id"] == fish_fry.id
+            )
+            assert fish_menu_entry_a["safe_for_user"] is False
+            assert fish_menu_entry_a["allergen_status"] == "unverifiable"
+            assert fish_menu_entry_a["reason_code"] == "ALLERGEN_UNVERIFIABLE"
+
+            # Standalone REST without conversation_id uses permanent profile restrictions only (never infers latest conv!).
+            rest_menu_standalone = await client.get(
                 f"/api/restaurants/{fish_fry.restaurant_id}/menu",
                 headers=h1,
             )
-            assert rest_menu_bypass.status_code == 200
-            fish_menu_entry = next(
-                d for d in rest_menu_bypass.json()["dishes"] if d["id"] == fish_fry.id
+            assert rest_menu_standalone.status_code == 200
+            fish_menu_standalone = next(
+                d for d in rest_menu_standalone.json()["dishes"] if d["id"] == fish_fry.id
             )
-            assert fish_menu_entry["safe_for_user"] is False
-            assert fish_menu_entry["allergen_status"] == "unverifiable"
-            assert fish_menu_entry["reason_code"] == "ALLERGEN_UNVERIFIABLE"
+            assert fish_menu_standalone["safe_for_user"] is True
 
-            rest_search_bypass = await client.get(
+            rest_search_with_a = await client.get(
                 "/api/restaurants",
                 params={"city": "Bengaluru", "conversation_id": conv_a},
                 headers=h1,
             )
-            assert rest_search_bypass.status_code == 200
-            assert rest_search_bypass.json()["total"] == 0
+            assert rest_search_with_a.status_code == 200
+            assert rest_search_with_a.json()["total"] == 0
 
-            # Cross-user conversation_id MUST return 404!
+            # Cross-user conversation_id MUST return 404 on REST and MCP!
             cross_search = await client.get(
                 "/api/restaurants",
                 params={"city": "Bengaluru", "conversation_id": conv_a},
@@ -266,24 +278,25 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
             )
             assert cross_search.status_code == 404
 
-            rest_cart_bypass = await client.post(
+            # REST cart add WITH Conversation A's ID enforces A's temporary fish restriction!
+            rest_cart_with_a = await client.post(
                 "/api/cart/items",
-                json={"dish_id": fish_fry.id, "quantity": 1},
+                json={"dish_id": fish_fry.id, "quantity": 1, "conversation_id": conv_a},
                 headers=h1,
             )
-            assert rest_cart_bypass.status_code == 422
-            assert rest_cart_bypass.json()["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
+            assert rest_cart_with_a.status_code == 422
+            assert rest_cart_with_a.json()["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
 
-            # 3. Direct MCP bypass attempts (with AND without X-Twiggy-Conversation-Id) MUST fail closed!
-            is_err_mcp_no_hdr, mcp_no_hdr = await _call_mcp_tool(
+            # 3. MCP WITH Conversation A's ID enforces A's temporary restriction; MCP WITHOUT conversation context uses permanent profile only!
+            is_err_mcp_with_a, mcp_with_a = await _call_mcp_tool(
                 app,
                 token=token1,
                 tool_name="add_to_cart",
                 arguments={"dish_id": fish_fry.id, "quantity": 1},
-                conversation_id=None,
+                conversation_id=conv_a,
             )
-            assert is_err_mcp_no_hdr is True
-            assert mcp_no_hdr["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
+            assert is_err_mcp_with_a is True
+            assert mcp_with_a["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
 
             is_err_mcp_hdr, mcp_hdr = await _call_mcp_tool(
                 app,
@@ -294,6 +307,29 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
             )
             assert is_err_mcp_hdr is False
             assert mcp_hdr["total"] == 0
+
+            # Standalone MCP without conversation context uses permanent profile only (returns open Bengaluru restaurants).
+            is_err_mcp_no_hdr, mcp_no_hdr = await _call_mcp_tool(
+                app,
+                token=token1,
+                tool_name="search_restaurants",
+                arguments={"city": "Bengaluru"},
+                conversation_id=None,
+            )
+            assert is_err_mcp_no_hdr is False
+            assert mcp_no_hdr["total"] > 0
+
+            # Cross-user X-Twiggy-Conversation-Id on /mcp is rejected with HTTP 404!
+            cross_mcp_resp = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={
+                    "Authorization": f"Bearer {token_other}",
+                    "X-Twiggy-Conversation-Id": conv_a,
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+            assert cross_mcp_resp.status_code == 404
 
             # 4. Ambiguous consent reply -> keeps PENDING_CONSENT, zero profile mutation!
             r_ambig = await client.post(
@@ -317,7 +353,7 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
                 await client.get(f"/api/conversations/{conv_a}", headers=h1)
             ).json()["pending_allergen_consent"]["status"] == "PENDING_CONSENT"
 
-            # 5. Decline consent -> profile stays empty, Conv A stays fail-closed, NEW Conv B inherits permanent only!
+            # 5. Decline consent -> profile stays empty, Conv A stays fail-closed, NEW Conv B & standalone REST/MCP do NOT inherit A's temporary restriction!
             r_decline = await client.post(
                 "/api/chat/stream",
                 json={
@@ -336,7 +372,7 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
                 "unsupported_allergens"
             ] == []
 
-            # Conv A STILL blocks Fish Fry!
+            # Conv A STILL blocks Fish Fry across REST and MCP!
             still_blocked_a = await client.post(
                 "/api/cart/items",
                 json={"dish_id": fish_fry.id, "quantity": 1, "conversation_id": conv_a},
@@ -345,7 +381,16 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
             assert still_blocked_a.status_code == 422
             assert still_blocked_a.json()["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
 
-            # New Conversation B (after decline) inherits permanently saved restrictions only -> veg dish succeeds!
+            # Standalone REST without conversation_id does NOT inherit Conv A's declined temporary allergy!
+            ok_standalone_rest = await client.post(
+                "/api/cart/items",
+                json={"dish_id": veg_dish.id, "quantity": 1},
+                headers=h1,
+            )
+            assert ok_standalone_rest.status_code == 200
+            assert (await client.delete("/api/cart", headers=h1)).status_code == 200
+
+            # New Conversation B (after decline) does NOT inherit Conv A's temporary restriction -> Fish Fry & veg allowed per permanent nonveg profile!
             conv_b = (await client.post("/api/conversations", headers=h1)).json()["id"]
             ok_in_b = await client.post(
                 "/api/cart/items",
@@ -353,8 +398,16 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
                 headers=h1,
             )
             assert ok_in_b.status_code == 200
+            is_err_mcp_b, _ = await _call_mcp_tool(
+                app,
+                token=token1,
+                tool_name="add_to_cart",
+                arguments={"dish_id": veg_dish.id, "quantity": 1},
+                conversation_id=conv_b,
+            )
+            assert is_err_mcp_b is False
 
-            # --- User 2: Sesame allergy -> explicit consent -> persists across new Conversation D, REST, MCP ---
+            # --- User 2: Sesame allergy -> explicit consent -> persists GLOBALLY across new Conversation D, standalone REST, and standalone MCP ---
             token2 = await _mint_eval_token(client, diet="veg", city="Bengaluru")
             h2 = {"Authorization": f"Bearer {token2}"}
             conv_c = (await client.post("/api/conversations", headers=h2)).json()["id"]
@@ -408,7 +461,7 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
                 "unsupported_allergens"
             ] == ["sesame"]
 
-            # New Conversation D, direct REST, and MCP ALL enforce sesame fail-closed!
+            # New Conversation D, standalone REST (NO conversation_id), and standalone MCP (NO conversation_id) ALL enforce permanent sesame fail-closed!
             conv_d = (await client.post("/api/conversations", headers=h2)).json()["id"]
             blocked_in_d = await client.post(
                 "/api/cart/items",
@@ -418,12 +471,20 @@ async def test_f11_fish_and_sesame_consent_decline_accept_ambiguous_and_bypass_a
             assert blocked_in_d.status_code == 422
             assert blocked_in_d.json()["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
 
+            blocked_standalone_rest = await client.post(
+                "/api/cart/items",
+                json={"dish_id": veg_dish.id, "quantity": 1},
+                headers=h2,
+            )
+            assert blocked_standalone_rest.status_code == 422
+            assert blocked_standalone_rest.json()["error"]["code"] == "ALLERGEN_UNVERIFIABLE"
+
             is_err_mcp_d, mcp_d = await _call_mcp_tool(
                 app,
                 token=token2,
                 tool_name="add_to_cart",
                 arguments={"dish_id": veg_dish.id, "quantity": 1},
-                conversation_id=conv_d,
+                conversation_id=None,
             )
             assert is_err_mcp_d is True
             assert mcp_d["error"]["code"] == "ALLERGEN_UNVERIFIABLE"

@@ -13,6 +13,7 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.logging import redact_log_text
 from app.models.conversation import ToolAuditLog
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ _REDACTED_KEYS: frozenset[str] = frozenset(
         "email",
         "phone",
         "full_name",
+        "cart_snapshot_hash",
+        "snapshot_hash",
     }
 )
 
@@ -69,9 +72,10 @@ def _sanitize_value(value: Any, *, depth: int) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, str):
-        if len(value) > _MAX_STRING_LEN:
-            return value[:_MAX_STRING_LEN] + "...[truncated]"
-        return value
+        scrubbed = redact_log_text(value)
+        if len(scrubbed) > _MAX_STRING_LEN:
+            return scrubbed[:_MAX_STRING_LEN] + "...[truncated]"
+        return scrubbed
     if depth >= _MAX_DEPTH:
         return f"<{type(value).__name__}>"
     if isinstance(value, dict):
@@ -84,7 +88,7 @@ def _sanitize_value(value: Any, *, depth: int) -> Any:
         if len(value) > _MAX_COLLECTION_ITEMS:
             clipped.append(f"...+{len(value) - _MAX_COLLECTION_ITEMS} more")
         return clipped
-    return str(value)[:_MAX_STRING_LEN]
+    return redact_log_text(str(value))[:_MAX_STRING_LEN]
 
 
 async def record_mcp_tool_audit(

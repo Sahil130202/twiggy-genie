@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -33,6 +34,10 @@ class OrderConfirmation(Base):
         CheckConstraint("tax_inr >= 0", name="tax_nonnegative"),
         CheckConstraint("grand_total_inr >= 0", name="grand_total_nonnegative"),
         CheckConstraint(
+            "grand_total_inr = subtotal_inr + delivery_fee_inr + tax_inr",
+            name="grand_total_arithmetic",
+        ),
+        CheckConstraint(
             "request_max_total_inr IS NULL OR request_max_total_inr > 0",
             name="request_max_total_positive",
         ),
@@ -42,6 +47,7 @@ class OrderConfirmation(Base):
             name="status_enum",
         ),
         Index("ix_order_confirmations_user_status", "user_id", "status"),
+        Index("ix_order_confirmations_status_expires", "status", "expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -129,10 +135,18 @@ class Order(Base):
         CheckConstraint("delivery_fee_inr >= 0", name="delivery_fee_nonnegative"),
         CheckConstraint("tax_inr >= 0", name="tax_nonnegative"),
         CheckConstraint("grand_total_inr >= 0", name="grand_total_nonnegative"),
+        CheckConstraint(
+            "grand_total_inr = subtotal_inr + delivery_fee_inr + tax_inr",
+            name="grand_total_arithmetic",
+        ),
         CheckConstraint("eta_minutes > 0", name="eta_positive"),
         CheckConstraint(
             "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
             name="status_enum",
+        ),
+        CheckConstraint(
+            "(status = 'CANCELLED') = (cancelled_at IS NOT NULL)",
+            name="cancelled_at_consistency",
         ),
         Index("ix_orders_user_placed_at", "user_id", "placed_at"),
     )
@@ -220,6 +234,10 @@ class OrderItem(Base):
         CheckConstraint("quantity BETWEEN 1 AND 50", name="quantity_range"),
         CheckConstraint("line_total_inr > 0", name="line_total_positive"),
         CheckConstraint(
+            "line_total_inr = unit_price_inr * quantity",
+            name="line_total_arithmetic",
+        ),
+        CheckConstraint(
             "veg_type_snapshot IN ('veg', 'egg', 'nonveg')",
             name="veg_type_snapshot_enum",
         ),
@@ -258,6 +276,11 @@ class OrderStatusEvent(Base):
 
     __tablename__ = "order_status_events"
     __table_args__ = (
+        UniqueConstraint(
+            "order_id",
+            "status",
+            name="uq_order_status_events_order_id_status",
+        ),
         CheckConstraint(
             "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
             name="status_enum",

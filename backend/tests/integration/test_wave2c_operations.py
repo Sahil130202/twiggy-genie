@@ -449,14 +449,14 @@ async def test_f12_cart_api_enforces_server_authoritative_cap_and_invalidates_co
     assert r_tamper.status_code == 422
     assert r_tamper.json()["error"]["code"] == "REQUEST_BUDGET_EXCEEDED"
 
-    # 5. Tampered browser STRIPS conversation_id AND sends max_total_inr=99999 -> STILL BLOCKED!
-    r_strip = await api_client.post(
+    # 5. Standalone REST request WITHOUT conversation_id uses permanent profile / explicit request params only (F-11 follow-up: never infers latest conversation).
+    r_standalone = await api_client.post(
         "/api/cart/items",
         headers=hdr_a,
-        json={"dish_id": "D2114", "quantity": 1, "max_total_inr": 99999},
+        json={"dish_id": "D2114", "quantity": 1, "max_total_inr": 500},
     )
-    assert r_strip.status_code == 422
-    assert r_strip.json()["error"]["code"] == "REQUEST_BUDGET_EXCEEDED"
+    assert r_standalone.status_code == 422
+    assert r_standalone.json()["error"]["code"] == "REQUEST_BUDGET_EXCEEDED"
 
     # 6. Legitimate cart mutation within cap invalidates pending confirmation (cannot bypass ConfirmationGate/preview).
     await db_session.execute(
