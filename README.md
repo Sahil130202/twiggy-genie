@@ -566,7 +566,39 @@ Following approval of Wave 2C (`acde715`, `38e1a82`) and the read-only Wave 3 au
 - **Alembic & Compose**: `0004_add_revoked_tokens (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), historical `eval/results/*`, and `backend/alembic/` untouched.
 
-**Status**: Mandatory milestones **M1–M6**, **Wave 1**, **Wave 2 (A/B/C)**, **Wave 3A (F-11, F-10, F-15, F-23)**, and **Wave 3B (F-11 follow-up, F-03, F-16, F-17, F-20)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 3B review before beginning Wave 3C.
+**Status**: Mandatory milestones **M1–M6** and all production-hardening waves (**Wave 1**, **Wave 2A/2B/2C**, **Wave 3A**, **Wave 3B**, and **Wave 3C: O-1 through O-8**) are implemented and verified against PostgreSQL `16.16`, Redis `7`, live Next.js, live FastAPI, and headless Chromium.
+
+---
+
+## 15. Production-Hardening Wave 3C (O-1 through O-8) & Pre-3C Cart Concurrency Tests
+
+Following approval of Wave 3B (`afc4e7e`, `85aec95`), two targeted F-16 cart concurrency regression tests and **Wave 3C final operational hardening (`O-1`–`O-8`)** were implemented (`0371b34`) and verified:
+
+- **Targeted Pre-3C Cart Concurrency Regression Tests (`backend/tests/integration/test_wave3b_db_and_mcp.py`)**:
+  - `test_f16_concurrent_different_restaurant_inserts_into_initially_empty_cart`: 6-way concurrent `replace_cart=False` inserts from `R001` & `R085` into an initially empty cart (`3` `200`, `3` `409 DIFFERENT_RESTAURANT_IN_CART`, strictly single-restaurant `cart_items` verified in PostgreSQL).
+  - `test_f16_two_browser_clients_stale_expected_version_returns_409_conflict`: two independent authenticated clients observing the same `cart.version` produce `200` + `409 CART_VERSION_CONFLICT` both sequentially and under simultaneous `asyncio.gather` race.
+- **O-1 — Full-Stack Playwright Chromium E2E (`frontend/playwright.config.ts`, `frontend/e2e/twiggy_e2e.spec.ts`, `infra/scripts/run_playwright_e2e.sh`, `backend/app/agent/providers/e2e_mock.py`)**:
+  - Installed `@playwright/test` + Chromium (`0` npm audit vulnerabilities); `LLM_PROVIDER=mock` is strictly rejected when `ENVIRONMENT=production`.
+  - Verified all 15 end-to-end flows in real Chromium against live Next.js + FastAPI + PostgreSQL `16.16` + Redis `7`: registration, `HttpOnly` cookie isolation, login, streaming chat, structured catalog actions, cart/profile drift & incompatible-item removal, order preview, reload hydration (valid & invalidated confirmations, zero `cart_snapshot_hash` leak), explicit confirmation, receipt restoration, order tracking & cancellation, allergy decline + cross-conversation isolation, explicit permanent allergy consent, and logout + server-side REST/MCP JWT revocation (`401`).
+- **O-2 — Redis Availability, `volatile-ttl`, TLS/Sentinel & Prometheus Metrics (`docker-compose.prod.yml`, `config.py`, `rate_limit.py`, `main.py`, `infra/monitoring/alerts.yml`)**:
+  - Updated production Redis to `--maxmemory-policy volatile-ttl` while retaining `RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed`.
+  - Added `rediss://` TLS and Redis Sentinel support (`REDIS_SENTINEL_NODES`), enriched `/readyz` with Redis memory/eviction telemetry, added Prometheus `/metrics` (optionally gated by `METRICS_BEARER_TOKEN`), and authored [alerts.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/monitoring/alerts.yml) + managed Redis HA guidance in [OPERATIONS.md](file:///Users/sahilnayak/Desktop/India%20AI%20Open/docs/OPERATIONS.md).
+- **O-3, O-4, O-5 & O-7 — `TWIGGYGCM2`, Scheduled Backups, Off-Site Upload & Automated Restore Drill (`backup_crypto.py`, `offsite_backup.py`, `infra/scripts/{backup_postgres,scheduled_backup,restore_postgres,restore_drill}.sh`, `infra/systemd/`, `infra/cron/`)**:
+  - Implemented `TWIGGYGCM2` with authenticated `key_id` bound into every chunk's GCM AAD, preserved `TWIGGYGCM1` read/verify/decrypt compatibility, and added `inspect`, `BACKUP_KEYRING_JSON` lookup, and zero-plaintext streaming `rekey`.
+  - Added overlap-locked `scheduled_backup.sh` (`flock`, exit `4` on overlap, JSON telemetry), opt-in `s3://`/`gs://`/`file://` off-site upload with post-upload SHA-256 + GCM verification, hard floor retaining `>= 3` verified backups, upload-failure local-prune protection, and repeatable `restore_drill.sh` with `trap EXIT` temporary-DB cleanup and protected-DB guardrails.
+- **O-6 — TLS Reverse Proxy Reference Configs (`infra/proxy/nginx.conf`, `infra/proxy/Caddyfile`)**:
+  - Provided TLS 1.2/1.3 configs with HSTS, unbuffered SSE (`/api/chat/stream`) and MCP (`/mcp`), `128k`/`128KB` MCP body limits, proxy header sanitization, private-CIDR-only `/metrics`, and ACME renewal procedures.
+- **O-8 — Overlap-Protected Scheduled Maintenance (`maintenance_service.py`, `infra/scripts/scheduled_maintenance.sh`, `infra/systemd/twiggy-maintenance.*`, `infra/cron/twiggy-ops.cron`)**:
+  - Added non-blocking `fcntl.flock` overlap protection (`exit 4`) and structured secret-free JSON telemetry (`duration_seconds`, `status`, row counts).
+
+### Wave 3C Verification Results
+- **Backend pytest suite (PostgreSQL `16.16` & Redis `7`)**: **`324 passed`** (`0 failed`, `0 skipped`, `113.93s`), including 2 new F-16 concurrency tests and 6 Wave 3C operational tests (`TWIGGYGCM1/2` compat/tamper/rekey, live Redis 2 MiB `volatile-ttl` saturation/eviction/recovery + `/metrics`, overlap-locked backup + off-site upload/retention/failure-guard + disposable restore drill, overlap-locked maintenance).
+- **Playwright Chromium E2E (`run_playwright_e2e.sh`)**: **`2 passed`** (`6.4s`, covering all 15 required browser flows against live Next.js + FastAPI + PG `16.16` + Redis `7`).
+- **Frontend tests, typecheck, build & audit**: **`30/30 passed`**, `tsc --noEmit` clean, `next build` (`19/19` routes), `npm audit` (**`found 0 vulnerabilities`**).
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Reverse-proxy syntax validation**: `nginx:1.27-alpine nginx -t` (**`exit 0`**) and `caddy:2-alpine caddy validate` (**`exit 0`, `Valid configuration`**).
+- **Live off-site backup & restore drill**: `TWIGGYGCM2` (`key_id=prod-2026-q4`, `482,264` bytes) uploaded to off-site target, downloaded & verified (`alembic_rev=0005_wave3_db_constraints_and_indexes`, `pg_trgm=true`, `table_count=15`, `restaurants=120`, `dishes=3000`, `wave3b_constraints_triggers_indexes=true`, `disposable_db_cleaned=true`, `errors=[]`).
+- **Alembic, Compose & Immutability**: `0005_wave3_db_constraints_and_indexes (head)`, `alembic check` (`No new upgrade operations detected.`), both Compose configs valid, dataset SHA-256 & `eval/` untouched.
 
 ---
 
