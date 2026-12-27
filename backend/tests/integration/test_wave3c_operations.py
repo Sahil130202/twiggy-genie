@@ -597,10 +597,13 @@ def test_o8_scheduled_maintenance_overlap_lock_and_telemetry(
 
 def test_o2_o6_prod_compose_proxy_and_alert_invariants() -> None:
     """Verify production Compose volatile-ttl, alert rules, and Nginx/Caddy TLS/SSE/MCP/header invariants."""
+    # Verify production Compose uses dedicated noeviction Redis + single-worker replicas + narrow TRUSTED_PROXY_IPS (A-02/A-03/A-05).
     prod_compose = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
-    assert "volatile-ttl" in prod_compose
-    assert "noeviction" not in prod_compose
+    assert "noeviction" in prod_compose
+    assert "volatile-ttl" not in prod_compose
     assert "fail_closed" in prod_compose
+    assert '--workers\n      - "1"' in prod_compose
+    assert "TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.28.0.20/32}" in prod_compose
     assert "REDIS_SENTINEL_NODES" in prod_compose
     assert "REDIS_TLS_CA_CERT" in prod_compose
 
@@ -613,6 +616,8 @@ def test_o2_o6_prod_compose_proxy_and_alert_invariants() -> None:
         "TwiggyRateLimiterFailClosed503",
     ):
         assert alert_name in alerts
+    assert "sum(increase(twiggy_rate_limiter_redis_errors_total[5m]))" in alerts
+    assert "sum(increase(twiggy_rate_limiter_fail_closed_503_total[5m]))" in alerts
 
     nginx_conf = (REPO_ROOT / "infra" / "proxy" / "nginx.conf").read_text(encoding="utf-8")
     assert "TLSv1.2 TLSv1.3" in nginx_conf
@@ -622,6 +627,11 @@ def test_o2_o6_prod_compose_proxy_and_alert_invariants() -> None:
     assert "location = /mcp" in nginx_conf
     assert "client_max_body_size 128k;" in nginx_conf
     assert "deny all;" in nginx_conf
+    # A-07: Security headers repeated inside both /api/chat/stream and /mcp location blocks (3 total occurrences incl. server block).
+    assert nginx_conf.count('add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;') >= 3
+    assert nginx_conf.count('add_header X-Content-Type-Options "nosniff" always;') >= 3
+    assert nginx_conf.count('add_header X-Frame-Options "DENY" always;') >= 3
+    assert nginx_conf.count('add_header Referrer-Policy "strict-origin-when-cross-origin" always;') >= 3
 
     caddyfile = (REPO_ROOT / "infra" / "proxy" / "Caddyfile").read_text(encoding="utf-8")
     assert "protocols tls1.2 tls1.3" in caddyfile

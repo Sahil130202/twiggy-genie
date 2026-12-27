@@ -59,6 +59,7 @@ class RetentionPruneResult:
     kept_verified: int
     pruned_files: list[str]
     skipped_reason: str | None = None
+    unverified_ignored: list[str] | None = None
 
 
 def _parse_offsite_uri(uri: str) -> tuple[str, str]:
@@ -381,6 +382,75 @@ def prune_local_backups(
     )
 
 
+def _parse_manifest_uploaded_at(manifest: dict[str, object]) -> datetime | None:
+    raw_ts = manifest.get("uploaded_at")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _verify_remote_cloud_archive(
+    scheme: str,
+    base_target: str,
+    name: str,
+    *,
+    passphrase: str | None,
+    keyring: dict[str, str] | None,
+) -> tuple[bool, datetime | None]:
+    """Download remote manifest + ciphertext to temp dir, verify SHA-256 & full AES-256-GCM auth (A-06).
+
+    Never writes plaintext to disk and cleans up temp ciphertext immediately.
+    Returns `(is_verified, uploaded_at_utc)`.
+    """
+    if "/" in name or "\\" in name or ".." in name or not name.endswith(".dump.gcm"):
+        return False, None
+
+    target_obj = f"{base_target}/{name}"
+    manifest_obj = f"{target_obj}.manifest.json"
+    with tempfile.TemporaryDirectory(prefix="twiggy_remote_verify_") as tmpdir:
+        tmp_dir = Path(tmpdir)
+        mf_path = tmp_dir / "manifest.json"
+        arc_path = tmp_dir / "archive.dump.gcm"
+
+        try:
+            if scheme == "s3":
+                _run_cli(["aws", "s3", "cp", manifest_obj, str(mf_path), "--only-show-errors"])
+                _run_cli(["aws", "s3", "cp", target_obj, str(arc_path), "--only-show-errors"])
+            else:
+                _run_cli(["gcloud", "storage", "cp", manifest_obj, str(mf_path)])
+                _run_cli(["gcloud", "storage", "cp", target_obj, str(arc_path)])
+
+            os.chmod(arc_path, 0o600)
+            manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                return False, None
+
+            expected_sha = manifest.get("sha256")
+            uploaded_at = _parse_manifest_uploaded_at(manifest)
+            if not isinstance(expected_sha, str) or len(expected_sha) != 64 or uploaded_at is None:
+                return False, None
+
+            fmt, key_id, _plaintext_bytes, actual_sha = _verify_archive_file(
+                arc_path, passphrase, keyring
+            )
+            if actual_sha != expected_sha:
+                return False, None
+            if manifest.get("format") and manifest.get("format") != fmt:
+                return False, None
+            if manifest.get("key_id") is not None and manifest.get("key_id") != key_id:
+                return False, None
+
+            return True, uploaded_at
+        except (OffsiteBackupError, BackupCryptoError, OSError, json.JSONDecodeError):
+            return False, None
+
+
 def prune_offsite_backups(
     offsite_uri: str,
     *,
@@ -388,7 +458,14 @@ def prune_offsite_backups(
     passphrase: str | None = None,
     keyring: dict[str, str] | None = None,
 ) -> RetentionPruneResult:
-    """Safely prune old off-site backups, never removing the last 3 verified backups."""
+    """Safely prune old off-site backups, never removing the last 3 genuinely verified backups (A-06).
+
+    For `s3://` and `gs://`:
+    - Verifies each candidate archive's manifest, SHA-256 checksum, AND full AES-256-GCM tags
+      before counting it toward the protected `>= 3` verified backups.
+    - Orders verified backups by verified manifest `uploaded_at` UTC timestamp (not filename alone).
+    - Never prunes a verified backup to make room for an unverified or corrupted archive.
+    """
     effective_keep = max(MIN_VERIFIED_BACKUPS_TO_KEEP, keep_count)
     scheme, base_target = _parse_offsite_uri(offsite_uri)
 
@@ -403,14 +480,34 @@ def prune_offsite_backups(
         )
 
     archives = list_offsite_archives(offsite_uri)
-    if len(archives) <= effective_keep:
+    verified_entries: list[tuple[datetime, str]] = []
+    unverified_names: list[str] = []
+
+    for name in archives:
+        ok, uploaded_at = _verify_remote_cloud_archive(
+            scheme,
+            base_target,
+            name,
+            passphrase=passphrase,
+            keyring=keyring,
+        )
+        if ok and uploaded_at is not None:
+            verified_entries.append((uploaded_at, name))
+        else:
+            unverified_names.append(name)
+
+    # Order genuinely verified backups newest-first by manifest uploaded_at timestamp (filename tie-breaker).
+    verified_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    if len(verified_entries) <= effective_keep:
         return RetentionPruneResult(
             target=offsite_uri,
-            kept_verified=len(archives),
+            kept_verified=len(verified_entries),
             pruned_files=[],
+            unverified_ignored=unverified_names,
         )
 
-    to_delete = archives[effective_keep:]
+    to_delete = [name for _ts, name in verified_entries[effective_keep:]]
     pruned: list[str] = []
     for name in to_delete:
         target_obj = f"{base_target}/{name}"
@@ -432,6 +529,7 @@ def prune_offsite_backups(
         target=offsite_uri,
         kept_verified=effective_keep,
         pruned_files=pruned,
+        unverified_ignored=unverified_names,
     )
 
 

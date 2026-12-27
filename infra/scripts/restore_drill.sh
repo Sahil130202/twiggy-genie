@@ -61,24 +61,26 @@ if [[ -z "${DISPOSABLE_DB}" ]]; then
   DISPOSABLE_DB="twiggy_restore_drill_$(date -u +%Y%m%d%H%M%S)_${RAND_HEX}"
 fi
 
-# Safety guard: NEVER allow restore_drill.sh to target any protected/production DB.
+# Safety guard: NEVER allow restore_drill.sh to target any protected/production DB
+# and enforce a strict allowlisted naming pattern (rejecting quotes, whitespace, SQL/shell metachars) (A-09).
 LOWER_DB="$(printf '%s' "${DISPOSABLE_DB}" | tr '[:upper:]' '[:lower:]')"
 case "${LOWER_DB}" in
-  twiggy_genie|twiggy_genie_eval|twiggy_genie_test|postgres|template0|template1|*prod*|*production*|*live*)
-    echo "{\"event\":\"restore_drill\",\"status\":\"failed\",\"error\":\"Refusing to run restore drill against protected database '${DISPOSABLE_DB}'.\"}" >&2
+  twiggy_genie|twiggy_genie_eval|twiggy_genie_test|twiggy_genie_e2e|postgres|template0|template1|*prod*|*production*|*live*)
+    echo '{"event":"restore_drill","status":"failed","error":"Refusing to run restore drill against a protected database."}' >&2
     exit 3
     ;;
 esac
-if [[ "${LOWER_DB}" != twiggy_restore_drill_* ]]; then
-  echo "{\"event\":\"restore_drill\",\"status\":\"failed\",\"error\":\"Restore drill target must start with 'twiggy_restore_drill_' (got '${DISPOSABLE_DB}').\"}" >&2
+if [[ ! "${DISPOSABLE_DB}" =~ ^twiggy_restore_drill_[a-z0-9_]{1,40}$ ]]; then
+  echo '{"event":"restore_drill","status":"failed","error":"Invalid --target-db: must match ^twiggy_restore_drill_[a-z0-9_]{1,40}$."}' >&2
   exit 3
 fi
 
 cleanup() {
   if [[ "${DB_CREATED}" == "true" ]]; then
     psql --host="${PG_HOST}" --port="${PG_PORT}" --username="${PG_USER}" --dbname="${ADMIN_DB}" --quiet \
-      -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DISPOSABLE_DB}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-    dropdb --host="${PG_HOST}" --port="${PG_PORT}" --username="${PG_USER}" --if-exists "${DISPOSABLE_DB}" >/dev/null 2>&1 || true
+      -v target_db="${DISPOSABLE_DB}" \
+      -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'target_db' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+    dropdb --host="${PG_HOST}" --port="${PG_PORT}" --username="${PG_USER}" --if-exists -- "${DISPOSABLE_DB}" >/dev/null 2>&1 || true
   fi
   if [[ -n "${TMP_DOWNLOAD_DIR}" && -d "${TMP_DOWNLOAD_DIR}" ]]; then
     rm -rf "${TMP_DOWNLOAD_DIR}"
