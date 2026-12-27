@@ -566,7 +566,34 @@ Following approval of Wave 2C (`acde715`, `38e1a82`) and the read-only Wave 3 au
 - **Alembic & Compose**: `0004_add_revoked_tokens (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), historical `eval/results/*`, and `backend/alembic/` untouched.
 
-**Status**: Mandatory milestones **M1–M6** and all production-hardening waves (**Wave 1**, **Wave 2A/2B/2C**, **Wave 3A**, **Wave 3B**, and **Wave 3C: O-1 through O-8**) are implemented and verified against PostgreSQL `16.16`, Redis `7`, live Next.js, live FastAPI, and headless Chromium.
+**Status**: Mandatory milestones **M1–M6** and production-hardening waves **Wave 1**, **Wave 2A/2B/2C**, **Wave 3A/3B/3C**, and **Wave 4A (A-01 through A-12)** are implemented and verified locally against PostgreSQL `16.16`, Redis `7` (`noeviction`), live Next.js, live FastAPI, and headless Chromium. Cloud staging/production provisioning remains required prior to production cutover.
+
+---
+
+## 16. Production-Hardening Wave 4A — Targeted Audit Remediation (A-01 through A-12)
+
+Following the independent adversarial audit (`92dbcac`), all verified code and local-config findings (**A-01** through **A-12**) were resolved in four grouped commits (`0316dfd`, `b575787`, `f88ac81`, `d032f47`):
+
+- **A-01 & A-05 — Redis 7 Lua `#!lua` OOM Enforcement & Dedicated `noeviction` Rate-Limit Redis (`rate_limit.py`, `docker-compose.prod.yml`, `docs/OPERATIONS.md`)**:
+  - Empirically reproduced Redis `7.4.9` `EVAL_COMPAT_MODE` behavior: bare `_REDIS_SLIDING_WINDOW_LUA` skipped `ZADD` OOM checks once `ZREMRANGEBYSCORE` marked the script dirty (`2,132,808` bytes used > `1,536,000` `maxmemory`), whereas prepending `#!lua` (with neither `allow-oom` nor `no-writes`) enforces `maxmemory` **upfront before `EVALSHA`**, immediately raising `OutOfMemoryError` -> HTTP `503 RATE_LIMITER_UNAVAILABLE`.
+  - Switched production Redis to `--maxmemory 256mb --maxmemory-policy noeviction` (`mem_limit: 384m` headroom) so active sliding-window buckets cannot be silently evicted, and enforced `RATE_LIMIT_BACKEND=redis` + `RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed` at production startup.
+- **A-02, A-04 & A-08 — Multi-Replica Metrics, `/readyz` Write Probe & Production `/metrics` Gate (`rate_limit.py`, `main.py`, `docker-compose.prod.yml`, `infra/monitoring/alerts.yml`)**:
+  - Switched production backend to `--workers 1` (scaled horizontally via container replicas) and updated PromQL alerts to `sum(increase(...[5m]))` / `min(twiggy_redis_up)` / `max(...)` (`promtool check rules` -> `5 rules`).
+  - Added `check_redis_write_readiness()` (`SET twiggy:health:probe:<uuid> 1 PX 5000 NX` + `DELETE`) to `/readyz` and `/metrics` so OOM (`reason="oom"`) and `READONLY` replicas (`reason="readonly"`) return `503` while `/livez` stays `200`.
+  - Disabled `/metrics` (`404`) in production when `METRICS_BEARER_TOKEN` is unset, and validated strong token entropy when set.
+- **A-03, A-07, A-10 & A-12 — Trusted Proxy Isolation, Nginx Security Headers, Secret Redaction & BFF Hardening (`docker-compose.prod.yml`, `main.py`, `nginx.conf`, `logging.py`, `providers/base.py`, BFF cart/logout routes)**:
+  - Assigned static internal BFF IP (`172.28.0.20` on `172.28.0.0/24`) with default `TRUSTED_PROXY_IPS=172.28.0.20/32`, rejected empty/wildcard `TRUSTED_PROXY_IPS` and `LLM_PROVIDER=mock` eagerly at production startup, repeated all 4 security `add_header` directives in Nginx `/api/chat/stream` and `/mcp` (`nginx -t` passing), expanded `redact_log_text` + `redact_secrets` for `AQ.` Gemini keys, query params, and API-key headers, forwarded `expected_version` on BFF `DELETE /api/cart*`, and added structured warning logs on BFF logout revocation errors.
+- **A-06 & A-09 — Verified Cloud Off-Site Retention Pruning & Strict `restore_drill.sh` Validation (`offsite_backup.py`, `restore_drill.sh`)**:
+  - Updated `s3://` and `gs://` retention pruning to verify each candidate's `.manifest.json`, SHA-256 checksum, and full AES-256-GCM tags, sort by verified `uploaded_at` UTC timestamp, preserve `>= 3` genuinely verified backups, and ignore corrupt/unverified objects.
+  - Restricted `restore_drill.sh --target-db` to `^twiggy_restore_drill_[a-z0-9_]{1,40}$` and parameterized `psql -v target_db=...`.
+- **A-11 — Isolated `twiggy_genie_e2e` Playwright Database & Expiry/Replay Coverage (`run_playwright_e2e.sh`, `twiggy_e2e.spec.ts`, `expiry_and_replay.spec.ts`)**:
+  - Dedicated disposable `twiggy_genie_e2e` database migrated/seeded fresh and dropped on `EXIT` (`twiggy_genie_eval` user count unchanged), runtime `localStorage`/`sessionStorage` zero-token assertions, plus real 3-second wall-clock preview TTL expiration and single-use confirmation replay E2E tests in Chromium.
+
+### Wave 4A Verification Results
+- **Backend `pytest` (PostgreSQL `16.16` + Redis `7` `noeviction`)**: **`342 passed`**, `0 failed`, `0 skipped` (`106.18s`).
+- **Playwright Chromium E2E (`run_playwright_e2e.sh`)**: **`3 passed`** (`twiggy_e2e.spec.ts` `2/2` in `4.3s` + `expiry_and_replay.spec.ts` `1/1` in `5.5s`); `eval_users_before=385 == eval_users_after=385`, `e2e_db_remaining=0`.
+- **Frontend tests, typecheck, build & audit**: **`30/30 passed`**, `tsc --noEmit` clean, `next build` (`19/19` routes), **`found 0 vulnerabilities`**.
+- **Standalone guardrails, Alembic, Nginx, Promtool & Dependencies**: **`15/15` guardrails**, `alembic check` clean, `nginx -t` OK, `promtool check rules` (`5 rules`), `pip-audit` (`0` runtime vulnerabilities; dev-only `pytest 8.4.2` advisory `PYSEC-2026-1845`), dataset SHA-256 & `eval/` untouched.
 
 ---
 
