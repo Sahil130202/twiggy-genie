@@ -9,6 +9,13 @@ import { MenuCards, RestaurantCards } from "@/components/CatalogCards";
 import { ConfirmationCard } from "@/components/ConfirmationCard";
 import { OrderTrackerPanel } from "@/components/OrderTrackerPanel";
 import { ToolTrace } from "@/components/ToolTrace";
+import {
+  buildClearCartPath,
+  buildRemoveCartItemPath,
+  buildRemoveIncompatiblePayload,
+  executeCartMutationWithConflictRecovery,
+  getCartExpectedVersion,
+} from "@/lib/cartConcurrency";
 import { buildAddDishActionPayload, buildMenuFetchPath } from "@/lib/catalogActions";
 import { DisplayTurn, hydrateTurnsFromMessages } from "@/lib/conversationHydration";
 import { consumeSSEStream } from "@/lib/sse";
@@ -55,6 +62,7 @@ export function GenieWorkspace() {
   const [cartLoading, setCartLoading] = useState(false);
   const [cartMutating, setCartMutating] = useState(false);
   const [cartError, setCartError] = useState<string | null>(null);
+  const [cartConflictNotice, setCartConflictNotice] = useState<string | null>(null);
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
@@ -100,7 +108,12 @@ export function GenieWorkspace() {
   }, []);
 
   const refreshCart = useCallback(
-    async (convIdOverride?: string | null) => {
+    async (
+      convIdOverride?: string | null,
+      options?: { clearConflictNotice?: boolean },
+    ): Promise<
+      { status: "ok"; cart: CartState } | { status: "unauthorized" } | { status: "error" }
+    > => {
       setCartLoading(true);
       setCartError(null);
       try {
@@ -112,17 +125,22 @@ export function GenieWorkspace() {
         const res = await fetch(url, { cache: "no-store" });
         if (res.status === 401) {
           handleUnauthorized();
-          return;
+          return { status: "unauthorized" };
         }
         if (!res.ok) {
           const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
           setCartError(formatApiError(errData, "Could not load cart."));
-          return;
+          return { status: "error" };
         }
         const data = (await res.json()) as CartState;
         setCart(data);
+        if (options?.clearConflictNotice) {
+          setCartConflictNotice(null);
+        }
+        return { status: "ok", cart: data };
       } catch {
         setCartError("Network error while refreshing cart.");
+        return { status: "error" };
       } finally {
         setCartLoading(false);
       }
@@ -724,27 +742,51 @@ export function GenieWorkspace() {
     if (cartMutating) return;
     setCartMutating(true);
     setCartError(null);
+    setCartConflictNotice(null);
     try {
-      const res = await fetch(`/api/cart/items/${encodeURIComponent(dishId)}`, {
-        method: "DELETE",
+      const expectedVersion = getCartExpectedVersion(cart);
+      const outcome = await executeCartMutationWithConflictRecovery<CartState>({
+        mutate: () =>
+          fetch(buildRemoveCartItemPath(dishId, expectedVersion), {
+            method: "DELETE",
+          }),
+        refreshAuthoritativeCart: () => refreshCart(activeConversationId),
       });
-      if (res.status === 401) {
+      if (outcome.status === "unauthorized") {
         handleUnauthorized();
         return;
       }
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
-        setCartError(formatApiError(errData, "Could not remove item from cart."));
+      if (outcome.status === "conflict_refreshed") {
+        setCart(outcome.cart);
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        markConfirmationsStale(
+          "Your cart was modified in another session. Review the refreshed cart before ordering.",
+        );
+        setLiveAnnouncement(outcome.message);
         return;
       }
-      const updated = (await res.json()) as CartState;
-      setCart(updated);
+      if (outcome.status === "conflict_refresh_failed") {
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        setLiveAnnouncement(outcome.message);
+        return;
+      }
+      if (outcome.status === "network_error") {
+        setCartError("Network error while removing item from cart.");
+        return;
+      }
+      if (outcome.status === "error") {
+        setCartError(
+          formatApiError(outcome.payload as ApiErrorPayload | null, "Could not remove item from cart."),
+        );
+        return;
+      }
+      setCart(outcome.cart);
       markConfirmationsStale(
         "Your cart changed after this preview. Review a new preview to confirm.",
       );
       setLiveAnnouncement("Removed item from cart.");
-    } catch {
-      setCartError("Network error while removing item from cart.");
     } finally {
       setCartMutating(false);
     }
@@ -754,29 +796,61 @@ export function GenieWorkspace() {
     if (cartMutating) return;
     setCartMutating(true);
     setCartError(null);
+    setCartConflictNotice(null);
     try {
-      const res = await fetch("/api/cart/remove-incompatible", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation_id: activeConversationId }),
+      const expectedVersion = getCartExpectedVersion(cart);
+      const outcome = await executeCartMutationWithConflictRecovery<CartState>({
+        mutate: () =>
+          fetch("/api/cart/remove-incompatible", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(
+              buildRemoveIncompatiblePayload({
+                conversationId: activeConversationId,
+                expectedVersion,
+              }),
+            ),
+          }),
+        refreshAuthoritativeCart: () => refreshCart(activeConversationId),
       });
-      if (res.status === 401) {
+      if (outcome.status === "unauthorized") {
         handleUnauthorized();
         return;
       }
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
-        setCartError(formatApiError(errData, "Could not clean up incompatible items."));
+      if (outcome.status === "conflict_refreshed") {
+        setCart(outcome.cart);
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        markConfirmationsStale(
+          "Your cart was modified in another session. Review the refreshed cart before ordering.",
+        );
+        setLiveAnnouncement(outcome.message);
         return;
       }
-      const updated = (await res.json()) as CartState;
-      setCart(updated);
+      if (outcome.status === "conflict_refresh_failed") {
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        setLiveAnnouncement(outcome.message);
+        return;
+      }
+      if (outcome.status === "network_error") {
+        setCartError("Network error while removing incompatible items.");
+        return;
+      }
+      if (outcome.status === "error") {
+        setCartError(
+          formatApiError(
+            outcome.payload as ApiErrorPayload | null,
+            "Could not clean up incompatible items.",
+          ),
+        );
+        return;
+      }
+      setCart(outcome.cart);
       markConfirmationsStale(
         "Incompatible items were removed from your cart. Request a fresh preview to confirm.",
       );
       setLiveAnnouncement("Removed incompatible items from your cart.");
-    } catch {
-      setCartError("Network error while removing incompatible items.");
     } finally {
       setCartMutating(false);
     }
@@ -786,23 +860,49 @@ export function GenieWorkspace() {
     if (cartMutating) return;
     setCartMutating(true);
     setCartError(null);
+    setCartConflictNotice(null);
     try {
-      const res = await fetch("/api/cart", { method: "DELETE" });
-      if (res.status === 401) {
+      const expectedVersion = getCartExpectedVersion(cart);
+      const outcome = await executeCartMutationWithConflictRecovery<CartState>({
+        mutate: () =>
+          fetch(buildClearCartPath(expectedVersion), {
+            method: "DELETE",
+          }),
+        refreshAuthoritativeCart: () => refreshCart(activeConversationId),
+      });
+      if (outcome.status === "unauthorized") {
         handleUnauthorized();
         return;
       }
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
-        setCartError(formatApiError(errData, "Could not clear cart."));
+      if (outcome.status === "conflict_refreshed") {
+        setCart(outcome.cart);
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        markConfirmationsStale(
+          "Your cart was modified in another session. Review the refreshed cart before ordering.",
+        );
+        setLiveAnnouncement(outcome.message);
         return;
       }
-      const updated = (await res.json()) as CartState;
-      setCart(updated);
+      if (outcome.status === "conflict_refresh_failed") {
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        setLiveAnnouncement(outcome.message);
+        return;
+      }
+      if (outcome.status === "network_error") {
+        setCartError("Network error while clearing cart.");
+        return;
+      }
+      if (outcome.status === "error") {
+        setCartError(
+          formatApiError(outcome.payload as ApiErrorPayload | null, "Could not clear cart."),
+        );
+        return;
+      }
+      setCart(outcome.cart);
       markConfirmationsStale("Your cart was cleared. Add items and preview again.");
       setLiveAnnouncement("Cart cleared.");
-    } catch {
-      setCartError("Network error while clearing cart.");
     } finally {
       setCartMutating(false);
     }
@@ -870,57 +970,74 @@ export function GenieWorkspace() {
   ) {
     if (catalogActionBusy) return;
     setGlobalError(null);
+    setCartError(null);
+    setCartConflictNotice(null);
     setPendingCartReplace(null);
     setCatalogActionBusy(true);
     try {
       // Structured authenticated BFF mutation: never sends untrusted dish names into
-      // user-role chat turns and never supplies browser-controlled max_total_inr (F-12).
+      // user-role chat turns, never supplies browser-controlled max_total_inr (F-12),
+      // and propagates authoritative Cart.version as expected_version (Wave 4A.1).
       const payload = buildAddDishActionPayload({
         dishId,
         conversationId: activeConversationId,
         quantity: 1,
         replaceCart,
+        expectedVersion: getCartExpectedVersion(cart),
       });
-      const res = await fetch("/api/cart/items", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const outcome = await executeCartMutationWithConflictRecovery<CartState>({
+        mutate: () =>
+          fetch("/api/cart/items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        refreshAuthoritativeCart: () => refreshCart(activeConversationId),
       });
-      if (res.status === 401) {
+      if (outcome.status === "unauthorized") {
         handleUnauthorized();
         return;
       }
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
-        if (errData?.error?.code === "DIFFERENT_RESTAURANT_IN_CART" && !replaceCart) {
+      if (outcome.status === "conflict_refreshed") {
+        setCart(outcome.cart);
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        markConfirmationsStale(
+          "Your cart was modified in another session. Review the refreshed cart before ordering.",
+        );
+        setLiveAnnouncement(outcome.message);
+        return;
+      }
+      if (outcome.status === "conflict_refresh_failed") {
+        setRightTab("cart");
+        setCartConflictNotice(outcome.message);
+        setLiveAnnouncement(outcome.message);
+        return;
+      }
+      if (outcome.status === "network_error") {
+        setGlobalError("Network error while adding item to cart.");
+        return;
+      }
+      if (outcome.status === "error") {
+        if (outcome.code === "DIFFERENT_RESTAURANT_IN_CART" && !replaceCart) {
           setPendingCartReplace({ dishId, dishName });
           setLiveAnnouncement(
             "Your cart has items from another restaurant. Confirm if you want to replace your cart.",
           );
           return;
         }
-        setGlobalError(formatApiError(errData, "Could not add item to cart."));
+        setGlobalError(
+          formatApiError(outcome.payload as ApiErrorPayload | null, "Could not add item to cart."),
+        );
         return;
       }
-      const updatedCart = (await res.json()) as CartState;
-      setCart(updatedCart);
+      setCart(outcome.cart);
       setRightTab("cart");
       // Mark prior order previews stale because cart contents changed.
-      setTurns((prev) =>
-        prev.map((t) =>
-          t.confirmation
-            ? {
-                ...t,
-                confirmationStale: true,
-                confirmationStaleReason:
-                  "Your cart changed after this preview. Review a new preview to confirm.",
-              }
-            : t,
-        ),
+      markConfirmationsStale(
+        "Your cart changed after this preview. Review a new preview to confirm.",
       );
       setLiveAnnouncement(`Added ${dishName} to your cart.`);
-    } catch {
-      setGlobalError("Network error while adding item to cart.");
     } finally {
       setCatalogActionBusy(false);
     }
@@ -1126,7 +1243,9 @@ export function GenieWorkspace() {
             loading={cartLoading}
             mutating={cartMutating}
             error={cartError}
-            onRefresh={() => void refreshCart()}
+            conflictNotice={cartConflictNotice}
+            onDismissConflict={() => setCartConflictNotice(null)}
+            onRefresh={() => void refreshCart(activeConversationId, { clearConflictNotice: true })}
             onRequestPreview={() => {
               setMobileRightOpen(false);
               void sendMessage("Please preview my current order.");

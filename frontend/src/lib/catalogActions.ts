@@ -17,6 +17,7 @@ export interface AddCartItemActionPayload {
   quantity: number;
   replace_cart?: boolean;
   conversation_id?: string;
+  expected_version?: number;
 }
 
 export function isValidRestaurantId(restaurantId: string): boolean {
@@ -40,6 +41,7 @@ export function buildAddDishActionPayload(params: {
   conversationId?: string | null;
   quantity?: number;
   replaceCart?: boolean;
+  expectedVersion?: number | null;
 }): AddCartItemActionPayload {
   const cleanedDishId = params.dishId.trim();
   if (!isValidDishId(cleanedDishId)) {
@@ -60,6 +62,13 @@ export function buildAddDishActionPayload(params: {
   const cid = params.conversationId?.trim();
   if (cid) {
     payload.conversation_id = cid;
+  }
+  if (
+    typeof params.expectedVersion === "number" &&
+    Number.isInteger(params.expectedVersion) &&
+    params.expectedVersion >= 0
+  ) {
+    payload.expected_version = params.expectedVersion;
   }
   return payload;
 }

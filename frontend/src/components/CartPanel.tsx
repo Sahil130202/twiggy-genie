@@ -9,6 +9,8 @@ interface CartPanelProps {
   loading?: boolean;
   mutating?: boolean;
   error?: string | null;
+  conflictNotice?: string | null;
+  onDismissConflict?: () => void;
   onRefresh: () => void;
   onRequestPreview?: () => void;
   onRemoveItem?: (dishId: string) => void;
@@ -23,6 +25,8 @@ export function CartPanel({
   loading = false,
   mutating = false,
   error = null,
+  conflictNotice = null,
+  onDismissConflict,
   onRefresh,
   onRequestPreview,
   onRemoveItem,
@@ -69,6 +73,26 @@ export function CartPanel({
           <p className="mt-0.5 text-[11px] text-sky-200/80">
             Hard cap for this request. Say &ldquo;make my limit ₹…&rdquo; to revise it.
           </p>
+        </div>
+      )}
+
+      {conflictNotice && (
+        <div
+          role="alert"
+          data-testid="cart-conflict-banner"
+          className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-950/50 px-3 py-2.5 text-xs text-amber-100"
+        >
+          <p className="leading-relaxed">{conflictNotice}</p>
+          {onDismissConflict && (
+            <button
+              type="button"
+              onClick={onDismissConflict}
+              aria-label="Dismiss cart conflict notice"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-900/50 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 

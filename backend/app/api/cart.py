@@ -119,7 +119,7 @@ async def remove_cart_item_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
-    expected_version: int | None = Query(default=None, ge=1),
+    expected_version: int | None = Query(default=None, ge=0),
 ) -> CartResponse:
     """Remove a single dish from the authenticated user's cart."""
     return await remove_cart_item(
@@ -140,7 +140,7 @@ async def clear_cart_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
-    expected_version: int | None = Query(default=None, ge=1),
+    expected_version: int | None = Query(default=None, ge=0),
 ) -> CartResponse:
     """Remove all items from the authenticated user's cart."""
     return await clear_cart(

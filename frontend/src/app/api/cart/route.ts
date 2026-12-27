@@ -24,9 +24,9 @@ export async function GET(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   const rawVersion = request.nextUrl.searchParams.get("expected_version");
   if (rawVersion !== null && rawVersion !== "") {
-    if (!/^[1-9]\d*$/.test(rawVersion)) {
+    if (!/^(0|[1-9]\d*)$/.test(rawVersion)) {
       return NextResponse.json(
-        { error: { code: "VALIDATION_ERROR", message: "expected_version must be a positive integer." } },
+        { error: { code: "VALIDATION_ERROR", message: "expected_version must be a non-negative integer." } },
         { status: 422 },
       );
     }

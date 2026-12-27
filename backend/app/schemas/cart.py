@@ -25,7 +25,7 @@ class CartItemAddRequest(BaseModel):
     max_total_inr: int | None = Field(default=None, gt=0, le=10_000_000)
     replace_cart: bool = False
     conversation_id: uuid.UUID | None = None
-    expected_version: int | None = Field(default=None, ge=1)
+    expected_version: int | None = Field(default=None, ge=0)
 
     @field_validator("dish_id", mode="after")
     @classmethod
@@ -44,7 +44,7 @@ class CartItemUpdateRequest(BaseModel):
     quantity: int = Field(ge=1, le=MAX_CART_ITEM_QUANTITY)
     max_total_inr: int | None = Field(default=None, gt=0, le=10_000_000)
     conversation_id: uuid.UUID | None = None
-    expected_version: int | None = Field(default=None, ge=1)
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class CartRemoveIncompatibleRequest(BaseModel):
@@ -53,7 +53,7 @@ class CartRemoveIncompatibleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: uuid.UUID | None = None
-    expected_version: int | None = Field(default=None, ge=1)
+    expected_version: int | None = Field(default=None, ge=0)
 
 
 class CartItemResponse(BaseModel):

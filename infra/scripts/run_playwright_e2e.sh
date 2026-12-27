@@ -143,10 +143,10 @@ if [[ $# -gt 0 ]]; then
   E2E_BACKEND_URL="http://127.0.0.1:${E2E_BACKEND_PORT}" \
   npx playwright test "$@"
 else
-  # Suite 1: Main 15-flow E2E suite (300s confirmation TTL)
+  # Suite 1: Main 15-flow E2E suite + Multi-tab cart optimistic concurrency (300s confirmation TTL)
   E2E_BASE_URL="http://127.0.0.1:${E2E_FRONTEND_PORT}" \
   E2E_BACKEND_URL="http://127.0.0.1:${E2E_BACKEND_PORT}" \
-  npx playwright test e2e/twiggy_e2e.spec.ts
+  npx playwright test e2e/twiggy_e2e.spec.ts e2e/cart_concurrency.spec.ts
 
   # Suite 2: Real wall-clock preview TTL expiry (3s) + single-use confirmation replay (A-11)
   start_backend 3
