@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     eval_token_rate_limit_requests: int = Field(default=120, ge=1, le=10000)
     eval_token_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     trusted_proxy_ips: str = Field(default="")
+    trusted_proxy_platform: Literal["", "vercel"] = Field(default="")
 
     # Commerce & safety guardrail thresholds
     confirmation_ttl_seconds: int = Field(default=300, ge=1, le=3600)

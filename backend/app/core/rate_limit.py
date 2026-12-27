@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 import ipaddress
 import logging
 import math
+import os
 import threading
 import time
 from typing import Literal, Protocol
@@ -167,13 +168,35 @@ def is_trusted_proxy_ip(
     return False
 
 
+def is_vercel_edge_trusted(trusted_proxy_platform: str = "") -> bool:
+    """Return True strictly when running on Vercel with explicit vercel proxy opt-in."""
+    return trusted_proxy_platform == "vercel" and os.environ.get("VERCEL") == "1"
+
+
 def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
     """Resolve client IP without trusting arbitrary X-Forwarded-For headers (F-23).
 
-    X-Forwarded-For is consulted ONLY when the direct socket peer IP matches an
-    exact IP or CIDR range in `trusted_proxy_ips`. When trusted, walks right-to-left
-    to pick the first untrusted client hop.
+    On Vercel (`VERCEL=1` with `TRUSTED_PROXY_PLATFORM=vercel`), reads Vercel's
+    edge-overwritten `x-vercel-forwarded-for` header (falling back to
+    `x-forwarded-for`). Elsewhere, X-Forwarded-For is consulted ONLY when the
+    direct socket peer IP matches an exact IP or CIDR range in `trusted_proxy_ips`.
     """
+    app_settings = getattr(
+        getattr(getattr(request, "app", None), "state", None), "settings", None
+    )
+    platform = getattr(app_settings, "trusted_proxy_platform", "") if app_settings else ""
+    if is_vercel_edge_trusted(platform):
+        vercel_xff = request.headers.get("x-vercel-forwarded-for", "")
+        if vercel_xff:
+            first_hop = vercel_xff.split(",")[0].strip()
+            if first_hop:
+                return first_hop
+        xff_vercel = request.headers.get("x-forwarded-for", "")
+        if xff_vercel:
+            first_hop = xff_vercel.split(",")[0].strip()
+            if first_hop:
+                return first_hop
+
     peer_ip = request.client.host if request.client and request.client.host else "unknown"
     if not is_trusted_proxy_ip(peer_ip, trusted_proxy_ips):
         return peer_ip

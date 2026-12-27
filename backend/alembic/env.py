@@ -10,6 +10,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
+from app.core.db import normalize_asyncpg_url
 from app.models import Base
 
 config = context.config
@@ -21,11 +22,18 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    """Resolve migration URL from explicit config override, env var, or app settings."""
+    """Resolve migration URL from explicit config override, direct/unpooled env var, or app settings."""
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
-        return configured
-    return os.environ.get("DATABASE_URL") or get_settings().database_url
+        return normalize_asyncpg_url(configured)
+    raw = (
+        os.environ.get("DATABASE_URL_DIRECT")
+        or os.environ.get("DATABASE_URL_UNPOOLED")
+        or os.environ.get("POSTGRES_URL_NON_POOLING")
+        or os.environ.get("DATABASE_URL")
+        or get_settings().database_url
+    )
+    return normalize_asyncpg_url(raw)
 
 
 def run_migrations_offline() -> None:

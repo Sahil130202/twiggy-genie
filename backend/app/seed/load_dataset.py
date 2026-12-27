@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
-from app.core.db import build_session_factory
+from app.core.db import build_session_factory, normalize_asyncpg_url
 from app.models.catalog import Dish, Restaurant
 
 
@@ -173,7 +173,7 @@ async def seed_dataset(session: AsyncSession, dataset_dir: Path) -> SeedSummary:
 
 
 async def _run_cli(database_url: str, dataset_dir: Path) -> SeedSummary:
-    engine = create_async_engine(database_url, poolclass=NullPool)
+    engine = create_async_engine(normalize_asyncpg_url(database_url), poolclass=NullPool)
     session_factory = build_session_factory(engine)
     try:
         async with session_factory() as session:

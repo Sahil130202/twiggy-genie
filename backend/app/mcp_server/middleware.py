@@ -31,7 +31,7 @@ from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from app.core.errors import AppError
-from app.core.rate_limit import is_trusted_proxy_ip
+from app.core.rate_limit import is_trusted_proxy_ip, is_vercel_edge_trusted
 from app.core.security import decode_and_verify_token, extract_bearer_token
 from app.mcp_server.context import (
     MCPRequestContext,
@@ -58,8 +58,21 @@ def _get_header(scope: Scope, target_name: bytes) -> str | None:
 def _get_client_ip_from_scope(
     scope: Scope,
     trusted_proxy_ips: frozenset[str],
+    trusted_proxy_platform: str = "",
 ) -> str:
     """Resolve client IP from ASGI scope without trusting arbitrary X-Forwarded-For (F-23)."""
+    if is_vercel_edge_trusted(trusted_proxy_platform):
+        vercel_xff = _get_header(scope, b"x-vercel-forwarded-for") or ""
+        if vercel_xff:
+            first_hop = vercel_xff.split(",")[0].strip()
+            if first_hop:
+                return first_hop
+        xff_vercel = _get_header(scope, b"x-forwarded-for") or ""
+        if xff_vercel:
+            first_hop = xff_vercel.split(",")[0].strip()
+            if first_hop:
+                return first_hop
+
     client = scope.get("client")
     peer_ip = client[0] if client and client[0] else "unknown"
     if not is_trusted_proxy_ip(peer_ip, trusted_proxy_ips):
@@ -124,7 +137,11 @@ class MCPSecurityASGIApp:
         settings = self._app.state.settings
         session_factory = self._app.state.session_factory
         rate_limiter = self._app.state.mcp_rate_limiter
-        client_ip = _get_client_ip_from_scope(scope, settings.trusted_proxy_ips_set)
+        client_ip = _get_client_ip_from_scope(
+            scope,
+            settings.trusted_proxy_ips_set,
+            settings.trusted_proxy_platform,
+        )
 
         # 1. Cryptographic Bearer JWT verification first (zero DB hit for invalid tokens).
         auth_header = _get_header(scope, b"authorization")

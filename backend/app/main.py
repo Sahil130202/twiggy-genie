@@ -39,6 +39,7 @@ from app.core.rate_limit import (
     check_redis_health,
     check_redis_write_readiness,
     collect_redis_telemetry,
+    is_vercel_edge_trusted,
 )
 from app.core.security import (
     _validate_strong_production_secret,
@@ -132,7 +133,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 )
             trusted_proxies = settings.trusted_proxy_ips_set
-            if not trusted_proxies:
+            if not trusted_proxies and not is_vercel_edge_trusted(
+                settings.trusted_proxy_platform
+            ):
                 raise AppError(
                     code="SERVER_MISCONFIGURED",
                     message="TRUSTED_PROXY_IPS must be explicitly configured in staging/production.",
