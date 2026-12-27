@@ -12,6 +12,7 @@ Covers:
 """
 
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import secrets
 
@@ -124,12 +125,16 @@ async def test_f04_production_starts_cleanly_with_generated_secret_and_compose_h
     """Production with a properly generated cryptographic secret boots and authenticates."""
     _ = db_session
     generated_secret = secrets.token_hex(32)  # 64 high-entropy hex chars
+    redis_url = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
     app = create_app(
         Settings(
             _env_file=None,  # type: ignore[call-arg]
             database_url=test_db_url,
             environment="production",
             jwt_secret=generated_secret,
+            rate_limit_backend="redis",
+            redis_url=redis_url,
+            trusted_proxy_ips="172.28.0.20/32",
             log_level="WARNING",
         )
     )
@@ -177,6 +182,7 @@ async def test_f05_normal_production_rejects_unauthenticated_eval_token_creation
 ) -> None:
     """Normal production fails closed on POST /api/eval/token even if dev flag copied."""
     generated_secret = secrets.token_hex(32)
+    redis_url = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
 
     # Case A: Default production settings (enable_eval_token_endpoint omitted / None).
     prod_default_app = create_app(
@@ -185,6 +191,9 @@ async def test_f05_normal_production_rejects_unauthenticated_eval_token_creation
             database_url=test_db_url,
             environment="production",
             jwt_secret=generated_secret,
+            rate_limit_backend="redis",
+            redis_url=redis_url,
+            trusted_proxy_ips="172.28.0.20/32",
             log_level="WARNING",
         )
     )
@@ -208,6 +217,9 @@ async def test_f05_normal_production_rejects_unauthenticated_eval_token_creation
             database_url=test_db_url,
             environment="production",
             jwt_secret=generated_secret,
+            rate_limit_backend="redis",
+            redis_url=redis_url,
+            trusted_proxy_ips="172.28.0.20/32",
             enable_eval_token_endpoint=True,
             allow_eval_token_in_production=False,
             log_level="WARNING",
@@ -337,12 +349,16 @@ async def test_f05_production_enabled_requires_strong_header_secret_at_startup_a
 
     # 2. Strong generated header secret starts cleanly and enforces X-Eval-Token-Secret.
     strong_eval_secret = secrets.token_hex(32)
+    redis_url = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
     app = create_app(
         Settings(
             _env_file=None,  # type: ignore[call-arg]
             database_url=test_db_url,
             environment="production",
             jwt_secret=prod_jwt,
+            rate_limit_backend="redis",
+            redis_url=redis_url,
+            trusted_proxy_ips="172.28.0.20/32",
             enable_eval_token_endpoint=True,
             allow_eval_token_in_production=True,
             eval_token_header_secret=strong_eval_secret,

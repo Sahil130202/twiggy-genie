@@ -13,6 +13,7 @@ Covers:
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import os
 import secrets
 from typing import Any
 from unittest.mock import patch
@@ -77,6 +78,9 @@ async def test_f22_production_disables_public_docs_and_restricts_cors(
         environment="production",
         jwt_secret=secrets.token_hex(32),
         cors_origins="https://genie.twiggy.example",
+        rate_limit_backend="redis",
+        redis_url=os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6379/0"),
+        trusted_proxy_ips="172.28.0.20/32",
         log_level="WARNING",
     )
     async with _running_test_app(prod_settings) as (_app, client):

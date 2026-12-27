@@ -23,7 +23,7 @@ import uuid
 from fastapi import Request, status
 from redis.asyncio import Redis
 from redis.asyncio.sentinel import Sentinel
-from redis.exceptions import RedisError
+from redis.exceptions import OutOfMemoryError, ReadOnlyError, RedisError
 
 from app.core.errors import AppError
 
@@ -71,12 +71,15 @@ class RateLimiterMetrics:
             }
 
 # Atomic sliding-window Lua script using Redis server TIME (immune to worker clock skew).
+# The `#!lua` shebang (with default flags — NO `allow-oom` and NO `no-writes`) exits
+# Redis 7 legacy EVAL_COMPAT_MODE so Redis enforces `maxmemory` OOM rejection UPFRONT
+# before executing any script line (even though `ZREMRANGEBYSCORE` runs before `ZADD`).
 # KEYS[1] = sorted-set key
 # ARGV[1] = max_requests
 # ARGV[2] = window_ms
 # ARGV[3] = unique member nonce
 # Returns: {allowed (0|1), retry_after_seconds}
-_REDIS_SLIDING_WINDOW_LUA = """
+_REDIS_SLIDING_WINDOW_LUA = """#!lua
 local key = KEYS[1]
 local max_requests = tonumber(ARGV[1])
 local window_ms = tonumber(ARGV[2])
@@ -452,7 +455,7 @@ async def check_redis_health(
     *,
     timeout_seconds: float = 2.0,
 ) -> tuple[bool, float | None]:
-    """Verify Redis connectivity with a bounded PING timeout for /readyz."""
+    """Verify basic Redis connectivity with a bounded PING timeout."""
     start = time.perf_counter()
     try:
         pong = await asyncio.wait_for(redis_client.ping(), timeout=timeout_seconds)
@@ -462,3 +465,53 @@ async def check_redis_health(
         return True, elapsed_ms
     except Exception:
         return False, None
+
+
+async def check_redis_write_readiness(
+    redis_client: Redis,
+    *,
+    timeout_seconds: float = 2.0,
+) -> tuple[bool, float | None, str | None]:
+    """Verify Redis can accept required rate-limiter writes (detects OOM and READONLY replicas) (A-04).
+
+    Uses an isolated temporary key (`twiggy:health:probe:<uuid>`) with `NX` and
+    a 5-second TTL (`PX 5000`), immediately cleaned up via `DELETE` so it never
+    overwrites existing keys and causes zero net memory growth.
+    Returns `(is_ready, latency_ms, failure_reason)`.
+    """
+    probe_key = f"twiggy:health:probe:{uuid.uuid4().hex}"
+    start = time.perf_counter()
+    wrote_key = False
+    try:
+        set_ok = await asyncio.wait_for(
+            redis_client.set(probe_key, "1", px=5000, nx=True),
+            timeout=timeout_seconds,
+        )
+        if not set_ok:
+            return False, None, "write_probe_failed"
+        wrote_key = True
+        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return True, elapsed_ms, None
+    except OutOfMemoryError:
+        return False, None, "oom"
+    except ReadOnlyError:
+        return False, None, "readonly"
+    except (RedisError, TimeoutError, asyncio.TimeoutError, OSError) as exc:
+        msg = str(exc).upper()
+        if "OOM" in msg:
+            return False, None, "oom"
+        if "READONLY" in msg:
+            return False, None, "readonly"
+        return False, None, "connection_error"
+    except Exception:
+        return False, None, "connection_error"
+    finally:
+        if wrote_key:
+            try:
+                await asyncio.wait_for(
+                    redis_client.delete(probe_key),
+                    timeout=min(1.0, timeout_seconds),
+                )
+            except Exception:
+                # 5-second PX TTL guarantees automatic cleanup even if DELETE fails.
+                pass

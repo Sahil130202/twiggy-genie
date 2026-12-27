@@ -37,9 +37,14 @@ from app.core.rate_limit import (
     SlidingWindowRateLimiter,
     build_redis_client,
     check_redis_health,
+    check_redis_write_readiness,
     collect_redis_telemetry,
 )
-from app.core.security import require_eval_token_header_secret, require_jwt_secret
+from app.core.security import (
+    _validate_strong_production_secret,
+    require_eval_token_header_secret,
+    require_jwt_secret,
+)
 from app.mcp_server.middleware import MCPSecurityASGIApp
 from app.mcp_server.server import create_mcp_server
 
@@ -101,9 +106,46 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if settings.is_production:
             require_jwt_secret(settings)
             if settings.jwt_algorithm != "HS256":
-                raise RuntimeError("Unsupported JWT_ALGORITHM configured in production.")
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="Unsupported JWT_ALGORITHM configured in production.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            if settings.llm_provider.strip().lower() == "mock":
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="LLM_PROVIDER=mock is forbidden in production.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
             if settings.eval_token_endpoint_enabled:
                 require_eval_token_header_secret(settings)
+            if settings.effective_rate_limit_backend != "redis":
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="Production requires RATE_LIMIT_BACKEND=redis (no local fallback).",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            if settings.rate_limit_redis_failure_mode != "fail_closed":
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="Production requires RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            trusted_proxies = settings.trusted_proxy_ips_set
+            if not trusted_proxies:
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="TRUSTED_PROXY_IPS must be explicitly configured in production.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            if any(entry in {"0.0.0.0/0", "::/0", "*"} for entry in trusted_proxies):
+                raise AppError(
+                    code="SERVER_MISCONFIGURED",
+                    message="TRUSTED_PROXY_IPS must not contain wildcard ranges in production.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            if settings.metrics_bearer_token.strip():
+                _validate_strong_production_secret(settings.metrics_bearer_token)
 
         rate_limit_backend = settings.effective_rate_limit_backend
         rate_limiter_metrics = RateLimiterMetrics()
@@ -296,11 +338,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         redis_required = redis_client is not None
         redis_ok = True
         redis_latency_ms: float | None = None
+        redis_failure_reason: str | None = None
         redis_telemetry: dict[str, object] | None = None
         if redis_required:
-            redis_ok, redis_latency_ms = await check_redis_health(
-                redis_client,
-                timeout_seconds=app_settings.redis_socket_timeout_seconds,
+            redis_ok, redis_latency_ms, redis_failure_reason = (
+                await check_redis_write_readiness(
+                    redis_client,
+                    timeout_seconds=app_settings.redis_socket_timeout_seconds,
+                )
             )
             if redis_ok:
                 redis_telemetry = await collect_redis_telemetry(
@@ -320,11 +365,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             else (
                 {
                     "status": "connected",
+                    "write_ready": True,
                     "latency_ms": redis_latency_ms,
                     **(redis_telemetry or {}),
                 }
                 if redis_ok
-                else {"status": "disconnected", "error": "Redis readiness check failed."}
+                else {
+                    "status": (
+                        "disconnected"
+                        if redis_failure_reason in (None, "connection_error")
+                        else "unhealthy"
+                    ),
+                    "write_ready": False,
+                    "reason": redis_failure_reason or "connection_error",
+                    "error": "Redis write-readiness check failed.",
+                }
             )
         )
 
@@ -349,9 +404,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.get("/metrics", tags=["system"], include_in_schema=False)
     async def prometheus_metrics(request: Request) -> PlainTextResponse:
-        """Prometheus exposition metrics for Redis memory pressure, evictions & rate-limiter errors (O-2)."""
+        """Prometheus exposition metrics for Redis memory pressure, evictions & rate-limiter errors (O-2, A-08).
+
+        In production (`ENVIRONMENT=production`), requires `METRICS_BEARER_TOKEN`;
+        when the token is unset in production, `/metrics` fails closed (404 disabled).
+        """
         app_settings: Settings = request.app.state.settings
         required_token = app_settings.metrics_bearer_token.strip()
+        if app_settings.is_production and not required_token:
+            return PlainTextResponse(
+                content="Metrics endpoint disabled.\n",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
         if required_token:
             auth_header = request.headers.get("authorization", "")
             expected = f"Bearer {required_token}"
@@ -385,24 +449,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
         redis_client = getattr(request.app.state, "redis_client", None)
         if redis_client is not None:
-            redis_ok, _ = await check_redis_health(
+            redis_write_ok, _, _ = await check_redis_write_readiness(
                 redis_client,
                 timeout_seconds=app_settings.redis_socket_timeout_seconds,
             )
-            telemetry = (
-                await collect_redis_telemetry(
-                    redis_client,
-                    timeout_seconds=app_settings.redis_socket_timeout_seconds,
-                    warn_ratio=app_settings.redis_memory_pressure_warn_ratio,
-                )
-                if redis_ok
-                else None
+            telemetry = await collect_redis_telemetry(
+                redis_client,
+                timeout_seconds=app_settings.redis_socket_timeout_seconds,
+                warn_ratio=app_settings.redis_memory_pressure_warn_ratio,
             )
             lines.extend(
                 [
-                    "# HELP twiggy_redis_up 1 when Redis responds to PING, 0 otherwise.",
+                    "# HELP twiggy_redis_up 1 when Redis passes write-readiness probe, 0 otherwise.",
                     "# TYPE twiggy_redis_up gauge",
-                    f"twiggy_redis_up {1 if redis_ok else 0}",
+                    f"twiggy_redis_up {1 if redis_write_ok else 0}",
                 ]
             )
             if telemetry is not None:

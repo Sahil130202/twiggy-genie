@@ -43,7 +43,7 @@ services:
       - --maxmemory
       - 256mb
       - --maxmemory-policy
-      - volatile-ttl
+      - noeviction
       - --save
       - ""
       - --appendonly
@@ -51,7 +51,7 @@ services:
     networks:
       - internal
     cpus: "0.5"
-    mem_limit: 320m
+    mem_limit: 384m
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
       interval: 10s
@@ -74,7 +74,7 @@ services:
       - --port
       - "8000"
       - --workers
-      - ${WEB_CONCURRENCY:-2}
+      - "1"
       - --timeout-graceful-shutdown
       - "30"
     depends_on:
@@ -101,7 +101,7 @@ services:
       ENABLE_EVAL_TOKEN_ENDPOINT: "false"
       ALLOW_EVAL_TOKEN_IN_PRODUCTION: "false"
       EVAL_TOKEN_HEADER_SECRET: ${EVAL_TOKEN_HEADER_SECRET:-}
-      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.28.0.20/32}
       RATE_LIMIT_BACKEND: redis
       REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}@redis:6379/0}
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in production}
@@ -112,7 +112,7 @@ services:
       REDIS_SENTINEL_NODES: ${REDIS_SENTINEL_NODES:-}
       REDIS_SENTINEL_MASTER_NAME: ${REDIS_SENTINEL_MASTER_NAME:-mymaster}
       REDIS_SENTINEL_PASSWORD: ${REDIS_SENTINEL_PASSWORD:-}
-      RATE_LIMIT_REDIS_FAILURE_MODE: ${RATE_LIMIT_REDIS_FAILURE_MODE:-fail_closed}
+      RATE_LIMIT_REDIS_FAILURE_MODE: fail_closed
       RATE_LIMIT_LOCAL_MAX_KEYS: ${RATE_LIMIT_LOCAL_MAX_KEYS:-10000}
       METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}
       MCP_MAX_BODY_BYTES: ${MCP_MAX_BODY_BYTES:-65536}
@@ -162,8 +162,9 @@ services:
       NEXT_PUBLIC_API_URL: ${APP_ORIGIN:?APP_ORIGIN must be set in production}
       BACKEND_INTERNAL_URL: http://backend:8000
     networks:
-      - internal
-      - edge
+      internal:
+        ipv4_address: 172.28.0.20
+      edge: {}
     ports:
       - "${FRONTEND_BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
     cpus: "1.0"
@@ -178,6 +179,9 @@ services:
 networks:
   internal:
     internal: true
+    ipam:
+      config:
+        - subnet: ${INTERNAL_NETWORK_SUBNET:-172.28.0.0/24}
   edge:
     driver: bridge
 

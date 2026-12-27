@@ -1,57 +1,57 @@
 # ==============================================================================
-# Twiggy Genie — Production Prometheus Alerting Rules (O-2)
-# Covers Redis memory pressure, evictions, availability & rate-limiter errors.
+# Twiggy Genie — Production Prometheus Alerting Rules (O-2, A-02, A-05)
+# Multi-replica safe PromQL aggregations (1 Uvicorn worker per container replica).
 # ==============================================================================
 groups:
   - name: twiggy-genie-redis-and-ratelimit
     interval: 30s
     rules:
       - alert: TwiggyRedisDown
-        expr: twiggy_redis_up == 0
+        expr: min(twiggy_redis_up) == 0
         for: 1m
         labels:
           severity: critical
           component: redis
         annotations:
-          summary: "Twiggy Genie Redis rate-limit store is unreachable"
-          description: "Redis health check has been 0 for >1m. Production rate limiting is failing closed with HTTP 503."
+          summary: "Twiggy Genie Redis rate-limit store is unreachable or write-unready"
+          description: "One or more backend replicas report Redis write-readiness 0 for >1m. Production rate limiting fails closed with HTTP 503."
 
       - alert: TwiggyRedisMemoryPressureHigh
-        expr: twiggy_redis_maxmemory_bytes > 0 and twiggy_redis_memory_utilization_ratio >= 0.80
+        expr: max(twiggy_redis_maxmemory_bytes) > 0 and max(twiggy_redis_memory_utilization_ratio) >= 0.80
         for: 5m
         labels:
           severity: warning
           component: redis
         annotations:
           summary: "Redis memory utilization >= 80% ({{ $value | humanizePercentage }})"
-          description: "Redis is approaching maxmemory; investigate rate-limit key cardinality or increase maxmemory / move to managed Redis HA."
+          description: "Dedicated noeviction rate-limit Redis is approaching maxmemory; scale memory or enable edge IP throttling before writes fail closed with HTTP 503."
 
       - alert: TwiggyRedisEvictionsActive
-        expr: increase(twiggy_redis_evicted_keys_total[5m]) > 0
-        for: 2m
+        expr: max(increase(twiggy_redis_evicted_keys_total[5m])) > 0
+        for: 1m
         labels:
           severity: warning
           component: redis
         annotations:
-          summary: "Redis volatile-ttl evictions detected ({{ $value }} keys in 5m)"
-          description: "Redis is evicting TTL-bearing keys under memory pressure. Rate-limit windows may shorten prematurely if pressure persists."
+          summary: "Unexpected Redis key evictions detected ({{ $value }} keys in 5m)"
+          description: "Dedicated rate-limit Redis should use noeviction; active evictions indicate a misconfigured eviction policy that can shorten sliding-window limits."
 
       - alert: TwiggyRateLimiterRedisErrors
-        expr: increase(twiggy_rate_limiter_redis_errors_total[5m]) > 0
+        expr: sum(increase(twiggy_rate_limiter_redis_errors_total[5m])) > 0
         for: 1m
         labels:
           severity: critical
           component: rate_limiter
         annotations:
-          summary: "Rate limiter encountered Redis errors ({{ $value }} in 5m)"
-          description: "Check Redis connectivity, TLS certificates, Sentinel failover status, and backend logs."
+          summary: "Rate limiter encountered Redis errors across replicas ({{ $value }} in 5m)"
+          description: "Check Redis connectivity, OOM status, READONLY replica state, TLS certificates, and Sentinel failover."
 
       - alert: TwiggyRateLimiterFailClosed503
-        expr: increase(twiggy_rate_limiter_fail_closed_503_total[5m]) > 5
+        expr: sum(increase(twiggy_rate_limiter_fail_closed_503_total[5m])) > 5
         for: 1m
         labels:
           severity: critical
           component: rate_limiter
         annotations:
-          summary: "Production rate limiter returning fail-closed HTTP 503 ({{ $value }} in 5m)"
-          description: "Clients are receiving 503 RATE_LIMITER_UNAVAILABLE due to Redis outage."
+          summary: "Production rate limiter returning fail-closed HTTP 503 across replicas ({{ $value }} in 5m)"
+          description: "Clients are receiving 503 RATE_LIMITER_UNAVAILABLE due to Redis unavailability or OOM under noeviction."

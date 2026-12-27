@@ -11,7 +11,9 @@ Use [docker-compose.prod.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open
 - **Mandatory Secrets (fail-fast if missing):** `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET` (32+ char high-entropy random secret generated via `openssl rand -hex 32`), `GEMINI_API_KEY`, `APP_ORIGIN` (`https://...`).
 - **Network Isolation:** `postgres` and `redis` attach strictly to the `internal: true` bridge network with zero host ports published.
 - **Non-Root Containers & Limits:** `backend` runs as `appuser` (`2.0 CPU / 1024 MiB`), `frontend` runs as `node` (`1.0 CPU / 512 MiB`), `postgres` (`2.0 CPU / 1024 MiB`), `redis` (`0.5 CPU / 320 MiB`).
-- **Graceful Shutdown:** Backend runs `uvicorn --workers ${WEB_CONCURRENCY:-2} --timeout-graceful-shutdown 30` with `stop_grace_period: 35s`.
+- **Graceful Shutdown & Horizontal Scaling:** Backend runs `uvicorn --workers 1 --timeout-graceful-shutdown 30` with `stop_grace_period: 35s`. Scale horizontally via multiple container replicas (`--scale backend=N` or Kubernetes Deployment replicas) rather than multi-worker processes inside one container so Prometheus metrics (`RateLimiterMetrics`) and per-conversation turn locks stay strictly consistent per replica.
+- **Trusted Proxy Isolation (`A-03`):** Production requires non-empty, non-wildcard `TRUSTED_PROXY_IPS` (defaults to `172.28.0.20/32` matching the `frontend` BFF container's static IP on the `172.28.0.0/24` `internal` network in `docker-compose.prod.yml`).
+- **Metrics Security (`A-08`):** `GET /metrics` is disabled (`404`) in production unless a strong `METRICS_BEARER_TOKEN` is configured, and must additionally be restricted to private monitoring CIDRs at the reverse proxy.
 - **Default Production Model:** `GEMINI_MODEL=gemini-3.5-flash-lite`.
 - **Eval Endpoint:** Disabled by default (`ENABLE_EVAL_TOKEN_ENDPOINT=false`, `ALLOW_EVAL_TOKEN_IN_PRODUCTION=false`). If ever enabled in production, startup requires a strong `EVAL_TOKEN_HEADER_SECRET`.
 
@@ -35,10 +37,12 @@ Single-node Redis in [docker-compose.prod.yml](file:///Users/sahilnayak/Desktop/
 - Enable TLS in transit (`rediss://...` + `REDIS_TLS_CA_CERT=/etc/ssl/certs/redis-ca.pem`, `REDIS_TLS_CERT_REQS=required`).
 - For self-hosted HA, configure Redis Sentinel (`REDIS_SENTINEL_NODES=sentinel-1:26379,sentinel-2:26379,sentinel-3:26379`, `REDIS_SENTINEL_MASTER_NAME=mymaster`, `REDIS_SENTINEL_PASSWORD=...`, `REDIS_PASSWORD=...`).
 
-### Memory Eviction Policy (`volatile-ttl`) & Failure Mode (`fail_closed`)
-- Production Redis uses `--maxmemory 256mb --maxmemory-policy volatile-ttl` because every Twiggy rate-limiter key carries an explicit `PEXPIRE` TTL (`window_ms + 1000`). Under transient memory pressure, Redis evicts keys nearest to natural expiry first instead of throwing global OOM errors (`noeviction`) that would lock out all users.
-- **Verified Caveat:** Sustained 100% memory saturation can still shorten active sliding-window buckets if long-lived keys are evicted early. Alerting rules in [alerts.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/monitoring/alerts.yml) fire on `>= 80%` memory utilization (`TwiggyRedisMemoryPressureHigh`), any eviction increase (`TwiggyRedisEvictionsActive`), Redis downtime (`TwiggyRedisDown`), and rate-limiter errors (`TwiggyRateLimiterRedisErrors`, `TwiggyRateLimiterFailClosed503`).
-- Production rate limiting stays **`RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed`** (`503 RATE_LIMITER_UNAVAILABLE`) so real Redis outages never silently fail open.
+### Memory Eviction Policy (`noeviction`) & Availability Trade-Off (`A-01`, `A-05`)
+- Production uses a **dedicated rate-limiting Redis instance** configured with `--maxmemory 256mb --maxmemory-policy noeviction` and container `mem_limit: 384m` (128 MiB container headroom above Redis `maxmemory`).
+- `_REDIS_SLIDING_WINDOW_LUA` declares the Redis 7 `#!lua` shebang (omitting `allow-oom` and `no-writes`), exiting legacy `EVAL_COMPAT_MODE` so Redis enforces `maxmemory` **upfront before executing `EVALSHA`** even though `ZREMRANGEBYSCORE` runs before `ZADD`.
+- **Security Guarantee:** Active sliding-window buckets are **never** silently evicted; an attacker cannot flood Redis with rotating keys to reset an active `429` bucket.
+- **Explicit Availability Trade-Off:** Under `noeviction` + `RATE_LIMIT_REDIS_FAILURE_MODE=fail_closed`, if `used_memory` reaches `256mb` (~30,000–50,000 normal active buckets or ~750k–1M single-entry spray keys), rate-limited writes immediately fail closed with HTTP `503 RATE_LIMITER_UNAVAILABLE` until existing 60-second keys expire, and `/readyz` (`check_redis_write_readiness`) immediately marks the replica `503 not_ready` (`reason: "oom"`). To mitigate DDoS memory exhaustion, keep edge/WAF IP throttling in front of Redis and act on `TwiggyRedisMemoryPressureHigh` (`>= 80%`) alerts in [alerts.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/monitoring/alerts.yml).
+- Production startup rejects non-`redis` rate-limit backends and rejects `fallback_local` so rate limiting can never silently weaken in production.
 
 ---
 
