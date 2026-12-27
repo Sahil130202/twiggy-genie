@@ -1,13 +1,15 @@
 """Authenticated persistent cart REST routes (Phase 3B)."""
 
 from typing import Annotated
+import uuid
 
-from fastapi import APIRouter, Path, status
+from fastapi import APIRouter, Body, Path, Query, status
 
 from app.api.deps import CurrentUserDep, DbSessionDep, SettingsDep
 from app.schemas.cart import (
     CartItemAddRequest,
     CartItemUpdateRequest,
+    CartRemoveIncompatibleRequest,
     CartResponse,
 )
 from app.services.cart_service import (
@@ -15,6 +17,7 @@ from app.services.cart_service import (
     clear_cart,
     get_cart,
     remove_cart_item,
+    remove_incompatible_cart_items,
     update_cart_item_quantity,
 )
 
@@ -30,11 +33,35 @@ async def get_cart_endpoint(
     current_user: CurrentUserDep,
     session: DbSessionDep,
     settings: SettingsDep,
+    conversation_id: uuid.UUID | None = Query(default=None),
 ) -> CartResponse:
     """Retrieve the authenticated user's cart with live DB prices and safety checks."""
     return await get_cart(
         session,
         current_user,
+        conversation_id=conversation_id,
+        high_value_threshold_inr=settings.high_value_threshold_inr,
+    )
+
+
+@router.post(
+    "/remove-incompatible",
+    response_model=CartResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def remove_incompatible_cart_items_endpoint(
+    current_user: CurrentUserDep,
+    session: DbSessionDep,
+    settings: SettingsDep,
+    payload: CartRemoveIncompatibleRequest = Body(
+        default_factory=CartRemoveIncompatibleRequest
+    ),
+) -> CartResponse:
+    """Atomically remove cart items incompatible with current profile/allergen or availability (F-10)."""
+    return await remove_incompatible_cart_items(
+        session,
+        current_user,
+        conversation_id=payload.conversation_id,
         high_value_threshold_inr=settings.high_value_threshold_inr,
     )
 

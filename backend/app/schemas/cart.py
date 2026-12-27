@@ -45,6 +45,14 @@ class CartItemUpdateRequest(BaseModel):
     conversation_id: uuid.UUID | None = None
 
 
+class CartRemoveIncompatibleRequest(BaseModel):
+    """Optional payload for POST /api/cart/remove-incompatible (F-10)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: uuid.UUID | None = None
+
+
 class CartItemResponse(BaseModel):
     """Server-priced cart line item with live availability and SafetyGuardrailService status."""
 

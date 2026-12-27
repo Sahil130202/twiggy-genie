@@ -43,6 +43,7 @@ class RestaurantSearchParams(BaseModel):
     only_open: bool = True
     query: str | None = Field(default=None, min_length=1, max_length=120)
     delivery_address_id: uuid.UUID | None = None
+    conversation_id: uuid.UUID | None = None
     limit: int = Field(default=20, ge=1, le=120)
 
     @field_validator("city", mode="after")
@@ -86,6 +87,7 @@ class RestaurantMenuParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     delivery_address_id: uuid.UUID | None = None
+    conversation_id: uuid.UUID | None = None
     only_safe: bool = False
     query: str | None = Field(default=None, min_length=1, max_length=120)
     max_dish_price: int | None = Field(default=None, gt=0, le=1_000_000)

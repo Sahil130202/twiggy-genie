@@ -92,6 +92,16 @@ def _write_state(conversation: Conversation, state: dict[str, Any]) -> None:
     conversation.confirmation_gate_state = dict(state)
 
 
+_ALLERGEN_PROFILE_SAVE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"save\s+(?:this|that|it|the|[a-z0-9_\-\s]{1,40})\s+to\s+(?:my\s+)?profile|"
+    r"add\s+(?:this|that|it|the|[a-z0-9_\-\s]{1,40})\s+to\s+(?:my\s+)?profile|"
+    r"persist\s+(?:this|that|it|[a-z0-9_\-\s]{1,40})\s+(?:allerg(?:y|ies|en|ens)|to\s+(?:my\s+)?profile)|"
+    r"remember\s+(?:my\s+)?(?:[a-z0-9_\-\s]{1,30}\s+)?allerg(?:y|ies)\s+(?:permanently|in\s+(?:my\s+)?profile)"
+    r")\b"
+)
+
+
 class ConfirmationGate:
     """PostgreSQL-backed confirmation gate for two-step and secondary order approvals."""
 
@@ -99,6 +109,9 @@ class ConfirmationGate:
         """Classify user text into `(is_clear_confirmation, is_ambiguous_or_modifying)`."""
         cleaned = text.strip()
         if not cleaned:
+            return False, False
+        # Strictly separate allergy-profile consent phrasing from order confirmation (F-11).
+        if _ALLERGEN_PROFILE_SAVE_RE.search(cleaned):
             return False, False
         if _MODIFICATION_OR_HESITATION_RE.search(cleaned):
             return False, True
@@ -144,6 +157,9 @@ class ConfirmationGate:
                 "city": addr.get("city"),
             }
 
+        existing_state = _read_state(conversation)
+        preserved_allergen_consent = existing_state.get("allergen_consent")
+
         state: dict[str, Any] = {
             "status": "AWAITING_CONFIRMATION",
             "preview_turn_id": str(turn_id),
@@ -168,6 +184,8 @@ class ConfirmationGate:
             "last_evaluated_turn_id": str(turn_id),
             "last_turn_ambiguous": False,
         }
+        if isinstance(preserved_allergen_consent, dict):
+            state["allergen_consent"] = dict(preserved_allergen_consent)
         conversation.last_preview_turn_id = turn_id
         conversation.active_confirmation_id = confirmation_uuid
         _write_state(conversation, state)

@@ -46,6 +46,10 @@ from app.services.cart_service import (
     REASON_REQUEST_BUDGET_EXCEEDED,
     REASON_RESTAURANT_CLOSED,
 )
+from app.services.conversation_context import (
+    build_effective_safety_user,
+    resolve_conversation_constraints,
+)
 from app.services.eta_service import ETAService
 from app.services.lifecycle_service import (
     CANCELLABLE_STATUSES,
@@ -374,6 +378,28 @@ async def preview_order(
     """Validate the authenticated user's live cart and issue a 5-min confirmation ID."""
     try:
         locked_user = await _lock_and_reload_user(session, user.id)
+        conv_constraints = await resolve_conversation_constraints(
+            session,
+            locked_user,
+            conversation_id=payload.conversation_id,
+            fallback_to_latest=True,
+        )
+        effective_user = conv_constraints.effective_user
+        effective_unsupported = list(conv_constraints.effective_unsupported_allergens)
+
+        # Authoritative request cap: client input may tighten, never raise persisted cap (F-12).
+        if (
+            conv_constraints.active_max_total_inr is not None
+            and payload.max_total_inr is not None
+        ):
+            effective_max_total_inr: int | None = min(
+                conv_constraints.active_max_total_inr, payload.max_total_inr
+            )
+        elif conv_constraints.active_max_total_inr is not None:
+            effective_max_total_inr = conv_constraints.active_max_total_inr
+        else:
+            effective_max_total_inr = payload.max_total_inr
+
         cart, cart_items = await _lock_cart_and_items(session, locked_user.id)
 
         if cart is None or not cart_items or cart.restaurant_id is None:
@@ -394,7 +420,11 @@ async def preview_order(
             cart.restaurant_id,
             cart_items,
         )
-        _validate_restaurant_dishes_and_safety(locked_user, restaurant, paired_items)
+        _validate_restaurant_dishes_and_safety(
+            effective_user,  # type: ignore[arg-type]
+            restaurant,
+            paired_items,
+        )
 
         subtotal_inr = sum(dish.price * ci.quantity for ci, dish in paired_items)
         delivery_fee_inr = DEMO_DELIVERY_FEE_INR
@@ -403,20 +433,20 @@ async def preview_order(
 
         # Hard request-specific spending cap: reject without creating any confirmation.
         if (
-            payload.max_total_inr is not None
-            and grand_total_inr > payload.max_total_inr
+            effective_max_total_inr is not None
+            and grand_total_inr > effective_max_total_inr
         ):
             raise AppError(
                 code=REASON_REQUEST_BUDGET_EXCEEDED,
                 message=(
                     f"Order total (Rs. {grand_total_inr}) exceeds request budget "
-                    f"limit (Rs. {payload.max_total_inr})."
+                    f"limit (Rs. {effective_max_total_inr})."
                 ),
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 details={
                     "grand_total_inr": grand_total_inr,
-                    "max_total_inr": payload.max_total_inr,
-                    "excess_inr": grand_total_inr - payload.max_total_inr,
+                    "max_total_inr": effective_max_total_inr,
+                    "excess_inr": grand_total_inr - effective_max_total_inr,
                 },
             )
 
@@ -446,9 +476,9 @@ async def preview_order(
             grand_total_inr=grand_total_inr,
             user_diet=locked_user.diet,
             user_allergens=locked_user.allergens,
-            user_unsupported_allergens=locked_user.unsupported_allergens,
+            user_unsupported_allergens=effective_unsupported,
             user_budget_inr=locked_user.budget_inr,
-            request_max_total_inr=payload.max_total_inr,
+            request_max_total_inr=effective_max_total_inr,
         )
 
         now_utc = await get_authoritative_utc_now(session, clock)
@@ -489,8 +519,14 @@ async def preview_order(
             "tax_inr": tax_inr,
             "grand_total_inr": grand_total_inr,
             "eta_minutes": eta_minutes,
-            "request_max_total_inr": payload.max_total_inr,
+            "request_max_total_inr": effective_max_total_inr,
             "profile_budget_inr": locked_user.budget_inr,
+            "conversation_id": (
+                str(conv_constraints.conversation_id)
+                if conv_constraints.conversation_id is not None
+                else None
+            ),
+            "effective_unsupported_allergens": effective_unsupported,
         }
 
         confirmation = OrderConfirmation(
@@ -505,7 +541,7 @@ async def preview_order(
             delivery_fee_inr=delivery_fee_inr,
             tax_inr=tax_inr,
             grand_total_inr=grand_total_inr,
-            request_max_total_inr=payload.max_total_inr,
+            request_max_total_inr=effective_max_total_inr,
             eta_minutes=eta_minutes,
             requires_high_value_ack=requires_high_value_ack,
             requires_budget_override_ack=requires_budget_override_ack,
@@ -533,7 +569,7 @@ async def preview_order(
         tax_inr=tax_inr,
         grand_total_inr=grand_total_inr,
         eta_minutes=eta_minutes,
-        request_max_total_inr=payload.max_total_inr,
+        request_max_total_inr=effective_max_total_inr,
         profile_budget_inr=locked_user.budget_inr,
         requires_budget_override_ack=requires_budget_override_ack,
         high_value_threshold_inr=settings.high_value_threshold_inr,
@@ -773,12 +809,71 @@ async def place_order(
                 ),
             )
 
+        # Resolve active conversation unsupported allergens (explicit payload, preview-linked, or latest) (F-11).
+        preview_conv_id: uuid.UUID | None = None
+        if isinstance(confirmation.snapshot_payload, dict):
+            raw_pcid = confirmation.snapshot_payload.get("conversation_id")
+            if isinstance(raw_pcid, str) and raw_pcid.strip():
+                try:
+                    preview_conv_id = uuid.UUID(raw_pcid.strip())
+                except ValueError:
+                    preview_conv_id = None
+
+        merged_conv_unsupported: set[str] = set()
+        if payload.conversation_id is not None:
+            req_constraints = await resolve_conversation_constraints(
+                session,
+                locked_user,
+                conversation_id=payload.conversation_id,
+                fallback_to_latest=False,
+            )
+            merged_conv_unsupported.update(req_constraints.conversation_unsupported_allergens)
+        if preview_conv_id is not None and preview_conv_id != payload.conversation_id:
+            try:
+                prev_constraints = await resolve_conversation_constraints(
+                    session,
+                    locked_user,
+                    conversation_id=preview_conv_id,
+                    fallback_to_latest=False,
+                )
+                merged_conv_unsupported.update(
+                    prev_constraints.conversation_unsupported_allergens
+                )
+            except AppError:
+                pass
+        if payload.conversation_id is None and preview_conv_id is None:
+            latest_constraints = await resolve_conversation_constraints(
+                session,
+                locked_user,
+                conversation_id=None,
+                fallback_to_latest=True,
+            )
+            merged_conv_unsupported.update(
+                latest_constraints.conversation_unsupported_allergens
+            )
+
+        effective_unsupported = sorted(
+            set(locked_user.unsupported_allergens or []) | merged_conv_unsupported
+        )
+        effective_user = build_effective_safety_user(locked_user, effective_unsupported)
+
         restaurant, paired_items = await _load_cart_restaurant_and_dishes(
             session,
             cart.restaurant_id,
             cart_items,
         )
-        _validate_restaurant_dishes_and_safety(locked_user, restaurant, paired_items)
+        try:
+            _validate_restaurant_dishes_and_safety(
+                effective_user,  # type: ignore[arg-type]
+                restaurant,
+                paired_items,
+            )
+        except AppError as safety_exc:
+            if safety_exc.code == "ALLERGEN_UNVERIFIABLE" and merged_conv_unsupported:
+                await _persist_confirmation_status_and_raise(
+                    session, confirmation, "INVALIDATED", safety_exc
+                )
+            raise
 
         subtotal_inr = sum(dish.price * ci.quantity for ci, dish in paired_items)
         delivery_fee_inr = DEMO_DELIVERY_FEE_INR
@@ -821,7 +916,7 @@ async def place_order(
             grand_total_inr=grand_total_inr,
             user_diet=locked_user.diet,
             user_allergens=locked_user.allergens,
-            user_unsupported_allergens=locked_user.unsupported_allergens,
+            user_unsupported_allergens=effective_unsupported,
             user_budget_inr=locked_user.budget_inr,
             request_max_total_inr=confirmation.request_max_total_inr,
         )

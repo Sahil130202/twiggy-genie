@@ -9,8 +9,10 @@ every commerce tool call.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import re
-from typing import Any
+from typing import Any, Literal
+import uuid
 
 from app.core.constants import (
     SUPPORTED_ALLERGENS,
@@ -401,6 +403,57 @@ def _parse_int_amount(raw: str | None) -> int | None:
     return val
 
 
+_ALLERGY_HYPOTHETICAL_PREFIX_RE = re.compile(
+    r"(?i)\b(?:what\s+if|hypothetically|suppose|imagine|pretend|for\s+example|e\.g\.)\b[^.!?;]{0,40}$"
+)
+
+_ALLERGEN_CONSENT_ORDER_WORDS_RE = re.compile(
+    r"(?i)\b(?:place\s+(?:the\s+|my\s+)?order|confirm\s+(?:the\s+|my\s+)?order|"
+    r"order\s+it|book\s+it|high[\s\-]*value|budget\s+override|checkout|preview)\b"
+)
+
+_ALLERGEN_CONSENT_EXPLICIT_ACCEPT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:yes\s*,?\s*)?(?:please\s+)?(?:save|add|store|keep|persist|update|remember)\s+"
+    r"(?:it|them|this|that|[a-z0-9_\-\s]{1,40})\s+"
+    r"(?:to\s+(?:my\s+)?profile|in\s+(?:my\s+)?profile|permanently)|"
+    r"(?:yes\s*,?\s*)?(?:please\s+)?(?:save|persist)\s+(?:to\s+(?:my\s+)?profile|permanently)|"
+    r"(?:yes\s*,?\s*)?i\s+(?:consent|agree|confirm)\s+(?:to\s+)?(?:saving|adding|persisting)"
+    r")\b"
+)
+
+_ALLERGEN_CONSENT_SIMPLE_ACCEPT_RE = re.compile(
+    r"(?i)^\s*(?:yes(?:\s*,?\s*(?:please|do\s+it|go\s+ahead|save\s+(?:it|them)|sure|okay|ok))?|"
+    r"please\s+save(?:\s+(?:it|them))?|save\s+(?:it|them)|sure|yep|yeah)\s*[.!]?\s*$"
+)
+
+_ALLERGEN_CONSENT_DECLINE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"don'?t\s+(?:save|add|persist|store|update)|"
+    r"do\s+not\s+(?:save|add|persist|store|update)|"
+    r"not\s+(?:now|permanently|to\s+(?:my\s+)?profile)|"
+    r"(?:only|just)\s+(?:for\s+)?this\s+(?:chat|conversation|order|session)|"
+    r"this\s+(?:chat|conversation)\s+only|"
+    r"keep\s+(?:it\s+|them\s+)?(?:for\s+)?this\s+(?:chat|conversation)\s+only|"
+    r"decline|skip\s+(?:saving|updating)|no\s+thanks?"
+    r")\b|^\s*no\s*[.!]?\s*$"
+)
+
+_ALLERGEN_CONSENT_AMBIGUOUS_RE = re.compile(
+    r"(?i)(?:\?|\b(?:maybe|not\s+sure|unsure|wait|hold\s+on|depends|what\s+does|"
+    r"but|however|instead|later|think\s+about|perhaps|might)\b)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AllergenConsentEvaluation:
+    """Result of evaluating a subsequent user turn against a pending allergy-save consent."""
+
+    decision: Literal["none", "accept", "decline", "ambiguous"]
+    allergens: tuple[str, ...] = ()
+    response_message: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractedConstraints:
     """Result of parsing a single user turn before/after persistence."""
@@ -476,6 +529,9 @@ class ConstraintTracker:
         raw_candidates: list[str] = []
         for pattern in _ALLERGY_PHRASE_PATTERNS:
             for match in pattern.finditer(text):
+                prefix = text[max(0, match.start() - 50) : match.start()]
+                if _ALLERGY_HYPOTHETICAL_PREFIX_RE.search(prefix):
+                    continue
                 segment = match.group(1).strip()
                 if not segment:
                     continue
@@ -496,6 +552,184 @@ class ConstraintTracker:
         if not raw_candidates:
             return [], []
         return partition_allergens(raw_candidates)
+
+    def record_pending_allergen_consent(
+        self,
+        *,
+        conversation: Conversation,
+        user: User,
+        turn_id: uuid.UUID,
+        detected_unsupported: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Record newly disclosed unsupported allergens for explicit consent without mutating profile.
+
+        Binds pending consent strictly to `(conversation.id, pending_allergens, prompted_turn_id)`
+        inside `conversations.confirmation_gate_state["allergen_consent"]`, separate from
+        order confirmation state (F-11).
+        """
+        existing_profile = set(user.unsupported_allergens or [])
+        newly_disclosed = sorted(
+            {tag for tag in detected_unsupported if tag and tag not in existing_profile}
+        )
+        if not newly_disclosed:
+            return ()
+
+        state = (
+            dict(conversation.confirmation_gate_state)
+            if isinstance(conversation.confirmation_gate_state, dict)
+            else {}
+        )
+        prior_consent = (
+            dict(state.get("allergen_consent"))
+            if isinstance(state.get("allergen_consent"), dict)
+            else {}
+        )
+        prior_pending = (
+            list(prior_consent.get("pending_allergens") or [])
+            if prior_consent.get("status") == "PENDING_CONSENT"
+            else []
+        )
+        merged_pending = sorted(
+            {tag for tag in [*prior_pending, *newly_disclosed] if tag not in existing_profile}
+        )
+        if not merged_pending:
+            return ()
+
+        state["allergen_consent"] = {
+            "status": "PENDING_CONSENT",
+            "pending_allergens": merged_pending,
+            "prompted_turn_id": str(turn_id),
+            "conversation_id": str(conversation.id),
+            "resolved_at": None,
+        }
+        conversation.confirmation_gate_state = state
+        return tuple(merged_pending)
+
+    def get_pending_allergen_consent(
+        self,
+        conversation: Conversation,
+    ) -> dict[str, Any] | None:
+        """Return active pending allergen consent record if bound to this conversation."""
+        state = (
+            conversation.confirmation_gate_state
+            if isinstance(conversation.confirmation_gate_state, dict)
+            else {}
+        )
+        consent = state.get("allergen_consent")
+        if not isinstance(consent, dict):
+            return None
+        if consent.get("status") != "PENDING_CONSENT":
+            return None
+        if str(consent.get("conversation_id") or "") != str(conversation.id):
+            return None
+        pending = [str(a) for a in (consent.get("pending_allergens") or []) if str(a).strip()]
+        if not pending:
+            return None
+        return consent
+
+    def resolve_allergen_consent_state(
+        self,
+        *,
+        conversation: Conversation,
+        decision: Literal["ACCEPTED", "DECLINED"],
+    ) -> None:
+        """Persist explicit consent resolution while preserving conversation fail-closed state."""
+        state = (
+            dict(conversation.confirmation_gate_state)
+            if isinstance(conversation.confirmation_gate_state, dict)
+            else {}
+        )
+        prior = (
+            dict(state.get("allergen_consent"))
+            if isinstance(state.get("allergen_consent"), dict)
+            else {}
+        )
+        prior["status"] = decision
+        prior["resolved_allergens"] = list(prior.get("pending_allergens") or [])
+        prior["pending_allergens"] = []
+        prior["conversation_id"] = str(conversation.id)
+        prior["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        state["allergen_consent"] = prior
+        conversation.confirmation_gate_state = state
+
+    def evaluate_allergen_consent_turn(
+        self,
+        *,
+        conversation: Conversation,
+        current_turn_id: uuid.UUID,
+        user_message: str,
+        order_confirmation_active: bool,
+    ) -> AllergenConsentEvaluation:
+        """Evaluate whether a subsequent turn explicitly accepts, declines, or is ambiguous on saving allergens."""
+        consent = self.get_pending_allergen_consent(conversation)
+        if consent is None:
+            return AllergenConsentEvaluation(decision="none")
+
+        # Never accept same-turn consent; require an explicit subsequent user turn.
+        if str(consent.get("prompted_turn_id") or "") == str(current_turn_id):
+            return AllergenConsentEvaluation(decision="none")
+
+        pending = tuple(str(a) for a in (consent.get("pending_allergens") or []))
+        allergens_label = ", ".join(pending)
+        cleaned = user_message.strip()
+        if not cleaned:
+            return AllergenConsentEvaluation(decision="none")
+
+        # Strictly separate order confirmation from allergy persistence consent.
+        if _ALLERGEN_CONSENT_ORDER_WORDS_RE.search(cleaned):
+            return AllergenConsentEvaluation(decision="none")
+
+        # Explicit decline takes precedence over accidental matches.
+        if _ALLERGEN_CONSENT_DECLINE_RE.search(cleaned):
+            return AllergenConsentEvaluation(
+                decision="decline",
+                allergens=pending,
+                response_message=(
+                    f"Understood — I have NOT saved {allergens_label} to your permanent profile. "
+                    f"I will keep {allergens_label} strictly fail-closed for the rest of this conversation, "
+                    "but new conversations will only inherit restrictions saved in your Profile."
+                ),
+            )
+
+        # Ambiguous/hedging replies NEVER mutate the permanent profile.
+        if _ALLERGEN_CONSENT_AMBIGUOUS_RE.search(cleaned):
+            return AllergenConsentEvaluation(
+                decision="ambiguous",
+                allergens=pending,
+                response_message=(
+                    f"I have not updated your permanent profile yet because your reply was unclear. "
+                    f"Your {allergens_label} restriction remains active in this conversation. "
+                    f"Please reply clearly with 'Yes, save {allergens_label} to my profile' to persist it across future conversations, "
+                    "or 'No, keep for this chat only' to keep it limited to this conversation."
+                ),
+            )
+
+        # Explicit profile-save wording works unambiguously even if an order preview existed.
+        if _ALLERGEN_CONSENT_EXPLICIT_ACCEPT_RE.search(cleaned):
+            return AllergenConsentEvaluation(
+                decision="accept",
+                allergens=pending,
+                response_message=(
+                    f"Saved {allergens_label} to your permanent allergy profile. "
+                    "It will now be enforced fail-closed across all future conversations, cart actions, and orders "
+                    "(any prior pending order preview has been invalidated)."
+                ),
+            )
+
+        # Short unambiguous affirmative ("yes" / "yes please" / "sure") is accepted ONLY
+        # when no order confirmation is simultaneously pending.
+        if not order_confirmation_active and _ALLERGEN_CONSENT_SIMPLE_ACCEPT_RE.match(cleaned):
+            return AllergenConsentEvaluation(
+                decision="accept",
+                allergens=pending,
+                response_message=(
+                    f"Saved {allergens_label} to your permanent allergy profile. "
+                    "It will now be enforced fail-closed across all future conversations, cart actions, and orders "
+                    "(any prior pending order preview has been invalidated)."
+                ),
+            )
+
+        return AllergenConsentEvaluation(decision="none")
 
     def process_user_message(
         self,

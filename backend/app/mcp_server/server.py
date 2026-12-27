@@ -84,7 +84,7 @@ async def _handle_search_restaurants(
     session: AsyncSession,
     user: User,
     args: MCPSearchRestaurantsInput,
-    _ctx: MCPRequestContext,
+    ctx: MCPRequestContext,
 ) -> BaseModel:
     params = RestaurantSearchParams(
         city=args.city,
@@ -98,6 +98,7 @@ async def _handle_search_restaurants(
         only_open=args.only_open,
         query=args.query,
         delivery_address_id=args.delivery_address_id,
+        conversation_id=ctx.conversation_id,
         limit=args.limit,
     )
     return await search_restaurants(session, user, params)
@@ -107,10 +108,11 @@ async def _handle_get_menu(
     session: AsyncSession,
     user: User,
     args: MCPGetMenuInput,
-    _ctx: MCPRequestContext,
+    ctx: MCPRequestContext,
 ) -> BaseModel:
     params = RestaurantMenuParams(
         delivery_address_id=args.delivery_address_id,
+        conversation_id=ctx.conversation_id,
         only_safe=args.only_safe,
         query=args.query,
         max_dish_price=args.max_dish_price,
@@ -131,6 +133,7 @@ async def _handle_add_to_cart(
         quantity=args.quantity,
         max_total_inr=args.max_total_inr,
         replace_cart=args.replace_cart,
+        conversation_id=ctx.conversation_id,
     )
     return await add_cart_item(
         session,
@@ -149,6 +152,7 @@ async def _handle_view_cart(
     return await get_cart(
         session,
         user,
+        conversation_id=ctx.conversation_id,
         high_value_threshold_inr=ctx.settings.high_value_threshold_inr,
     )
 
@@ -162,6 +166,7 @@ async def _handle_preview_order(
     payload = OrderPreviewRequest(
         delivery_address_id=args.delivery_address_id,
         max_total_inr=args.max_total_inr,
+        conversation_id=ctx.conversation_id,
     )
     return await preview_order(
         session,
@@ -182,6 +187,7 @@ async def _handle_place_order(
         confirmation_id=args.confirmation_id,
         high_value_ack=args.high_value_ack,
         budget_override_ack=args.budget_override_ack,
+        conversation_id=ctx.conversation_id,
     )
     return await place_order(
         session,

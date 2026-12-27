@@ -96,12 +96,50 @@ export type OrderStatus =
   | "DELIVERED"
   | "CANCELLED";
 
+export interface ActiveConfirmationState {
+  confirmation_id: string;
+  status: "PENDING" | "CONSUMED" | "EXPIRED" | "INVALIDATED";
+  is_actionable: boolean;
+  stale_reason: string | null;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: ConfirmationItem[];
+  subtotal_inr: number;
+  delivery_fee_inr: number;
+  tax_inr: number;
+  grand_total_inr: number;
+  eta_minutes: number;
+  delivery_address?: {
+    id?: string;
+    label?: string;
+    city?: string;
+  } | null;
+  profile_budget_inr: number | null;
+  request_max_total_inr: number | null;
+  requires_high_value_ack: boolean;
+  requires_budget_override_ack: boolean;
+  high_value_ack_granted: boolean;
+  budget_override_ack_granted: boolean;
+  secondary_confirmation_required: boolean;
+  missing_acknowledgments: string[];
+  expires_at: string;
+  server_now: string;
+}
+
+export interface PendingAllergenConsentState {
+  status: "PENDING_CONSENT" | "ACCEPTED" | "DECLINED";
+  pending_allergens: string[];
+  conversation_id: string;
+}
+
 export interface ConversationSummary {
   id: string;
   active_max_total_inr: number | null;
   active_unsupported_allergens: string[];
   active_confirmation_id: string | null;
   confirmation_gate_status: string;
+  active_confirmation?: ActiveConfirmationState | null;
+  pending_allergen_consent?: PendingAllergenConsentState | null;
   created_at: string;
   updated_at: string;
 }

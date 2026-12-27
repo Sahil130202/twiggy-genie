@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
 import {
+  buildUpstreamForwardingHeaders,
   DEFAULT_CHAT_MAX_BODY_BYTES,
   DEFAULT_JSON_MAX_BODY_BYTES,
   DEFAULT_SSE_TIMEOUT_MS,
@@ -190,10 +191,16 @@ export async function proxyAuthenticatedRequest(
     bodyText = bodyResult.body;
   }
 
+  const { headers: forwardingHeaders, requestId } = buildUpstreamForwardingHeaders(
+    request.headers,
+    process.env,
+  );
+
   try {
     const upstream = await fetch(`${getBackendBaseUrl()}${backendPath}`, {
       method,
       headers: {
+        ...forwardingHeaders,
         Authorization: `Bearer ${token}`,
         ...(bodyText !== undefined && bodyText.length > 0
           ? { "Content-Type": "application/json" }
@@ -204,25 +211,67 @@ export async function proxyAuthenticatedRequest(
       signal: AbortSignal.timeout(getUpstreamTimeoutMs()),
     });
 
-    const data = await upstream.json().catch(() => ({
-      error: { code: "UPSTREAM_ERROR", message: "Unexpected backend response." },
-    }));
+    const responseRequestId = upstream.headers.get("x-request-id") || requestId;
 
     if (upstream.status === 401) {
       await clearSessionCookie(request);
     }
 
-    return NextResponse.json(data, { status: upstream.status });
+    if (upstream.status === 204) {
+      return new NextResponse(null, {
+        status: 204,
+        headers: { "X-Request-Id": responseRequestId },
+      });
+    }
+
+    const contentType = upstream.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "UPSTREAM_ERROR",
+            message: "Unexpected non-JSON response from backend service.",
+          },
+        },
+        {
+          status: upstream.ok ? 502 : upstream.status,
+          headers: { "X-Request-Id": responseRequestId },
+        },
+      );
+    }
+
+    let data: unknown;
+    try {
+      data = await upstream.json();
+    } catch {
+      return NextResponse.json(
+        {
+          error: {
+            code: "UPSTREAM_ERROR",
+            message: "Malformed JSON response from backend service.",
+          },
+        },
+        {
+          status: upstream.ok ? 502 : upstream.status,
+          headers: { "X-Request-Id": responseRequestId },
+        },
+      );
+    }
+
+    return NextResponse.json(data, {
+      status: upstream.status,
+      headers: { "X-Request-Id": responseRequestId },
+    });
   } catch (err) {
     if (isTimeoutError(err)) {
       return NextResponse.json(
         { error: { code: "GATEWAY_TIMEOUT", message: "Backend request timed out." } },
-        { status: 504 },
+        { status: 504, headers: { "X-Request-Id": requestId } },
       );
     }
     return NextResponse.json(
       { error: { code: "BACKEND_UNAVAILABLE", message: "Backend service is unavailable." } },
-      { status: 503 },
+      { status: 503, headers: { "X-Request-Id": requestId } },
     );
   }
 }
@@ -247,6 +296,11 @@ export async function proxyAuthenticatedSSEStream(
   if (!bodyResult.ok) return bodyResult.response;
   const bodyText = bodyResult.body;
 
+  const { headers: forwardingHeaders, requestId } = buildUpstreamForwardingHeaders(
+    request.headers,
+    process.env,
+  );
+
   const combinedSignal = AbortSignal.any([
     request.signal,
     AbortSignal.timeout(getSseTimeoutMs()),
@@ -256,6 +310,7 @@ export async function proxyAuthenticatedSSEStream(
     const upstream = await fetch(`${getBackendBaseUrl()}${backendPath}`, {
       method: "POST",
       headers: {
+        ...forwardingHeaders,
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         Accept: "text/event-stream",
@@ -264,6 +319,8 @@ export async function proxyAuthenticatedSSEStream(
       cache: "no-store",
       signal: combinedSignal,
     });
+
+    const responseRequestId = upstream.headers.get("x-request-id") || requestId;
 
     if (upstream.status === 401) {
       await clearSessionCookie(request);
@@ -274,7 +331,10 @@ export async function proxyAuthenticatedSSEStream(
       const data = await upstream.json().catch(() => ({
         error: { code: "UPSTREAM_ERROR", message: "Unable to start chat stream." },
       }));
-      return NextResponse.json(data, { status: upstream.status || 502 });
+      return NextResponse.json(data, {
+        status: upstream.status || 502,
+        headers: { "X-Request-Id": responseRequestId },
+      });
     }
 
     const headers = new Headers({
@@ -282,6 +342,7 @@ export async function proxyAuthenticatedSSEStream(
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "X-Request-Id": responseRequestId,
     });
     const convIdHeader = upstream.headers.get("x-conversation-id");
     if (convIdHeader) {
@@ -299,12 +360,12 @@ export async function proxyAuthenticatedSSEStream(
     if (isTimeoutError(err)) {
       return NextResponse.json(
         { error: { code: "GATEWAY_TIMEOUT", message: "Chat stream timed out." } },
-        { status: 504 },
+        { status: 504, headers: { "X-Request-Id": requestId } },
       );
     }
     return NextResponse.json(
       { error: { code: "BACKEND_UNAVAILABLE", message: "Backend service is unavailable." } },
-      { status: 503 },
+      { status: 503, headers: { "X-Request-Id": requestId } },
     );
   }
 }

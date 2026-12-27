@@ -12,7 +12,7 @@ from typing import Any
 import uuid
 
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.confirmation_gate import ConfirmationGate
@@ -33,7 +33,10 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.mcp_server.audit import sanitize_tool_args
 from app.models.conversation import Conversation, ConversationMessage, ToolAuditLog
+from app.models.order import OrderConfirmation
 from app.models.user import User
+from app.schemas.profile import ProfileUpdateRequest
+from app.services.profile_service import update_user_profile
 
 logger = logging.getLogger(__name__)
 
@@ -794,7 +797,13 @@ class GenieOrchestrator:
                 "usage_available": (in_toks is not None or out_toks is not None),
             }
 
-        # Step 1: Load conversation (row-locked), persist user message, update ConstraintTracker + ConfirmationGate.
+        # Step 1: Load conversation (row-locked), persist user message, evaluate F-11 allergy consent,
+        # then update ConstraintTracker + ConfirmationGate.
+        newly_prompted_allergens: tuple[str, ...] = ()
+        allergen_consent_reply: str | None = None
+        allergen_consent_reason: str | None = None
+        allergen_consent_accept_tags: tuple[str, ...] = ()
+
         async with self._session_factory() as db:
             conv = await self._load_conversation(
                 db,
@@ -817,24 +826,202 @@ class GenieOrchestrator:
                     message_metadata={},
                 )
             )
-            constraints = self._constraints.process_user_message(
-                conversation=conv,
-                user_message=user_message,
+
+            # Evaluate pending F-11 allergen persistence consent strictly separately from order confirmation.
+            gate_state_before = (
+                conv.confirmation_gate_state
+                if isinstance(conv.confirmation_gate_state, dict)
+                else {}
             )
-            gate_eval = self._gate.evaluate_user_turn(
+            order_confirmation_active = bool(
+                conv.active_confirmation_id is not None
+                and str(gate_state_before.get("status") or "IDLE")
+                in {"AWAITING_CONFIRMATION", "AWAITING_SECONDARY_ACK", "CONFIRMED"}
+            )
+            consent_eval = self._constraints.evaluate_allergen_consent_turn(
                 conversation=conv,
                 current_turn_id=turn_id,
                 user_message=user_message,
+                order_confirmation_active=order_confirmation_active,
             )
-            await db.commit()
 
-            # Snapshot fields cleanly before leaving this DB session.
-            clarification_msg = (
-                constraints.clarification_message
-                if constraints.clarification_required
-                else None
+            if consent_eval.decision == "accept":
+                allergen_consent_accept_tags = consent_eval.allergens
+                allergen_consent_reply = consent_eval.response_message
+                allergen_consent_reason = "allergen_consent_accepted"
+                await db.commit()
+                clarification_msg = None
+                gate_eval = None
+                gate_state_snapshot = dict(conv.confirmation_gate_state or {})
+            elif consent_eval.decision == "decline":
+                self._constraints.resolve_allergen_consent_state(
+                    conversation=conv,
+                    decision="DECLINED",
+                )
+                allergen_consent_reply = consent_eval.response_message
+                allergen_consent_reason = "allergen_consent_declined"
+                await db.commit()
+                clarification_msg = None
+                gate_eval = None
+                gate_state_snapshot = dict(conv.confirmation_gate_state or {})
+            elif consent_eval.decision == "ambiguous":
+                allergen_consent_reply = consent_eval.response_message
+                allergen_consent_reason = "allergen_consent_ambiguous"
+                await db.commit()
+                clarification_msg = None
+                gate_eval = None
+                gate_state_snapshot = dict(conv.confirmation_gate_state or {})
+            else:
+                prev_unsupported = set(conv.active_unsupported_allergens or [])
+                constraints = self._constraints.process_user_message(
+                    conversation=conv,
+                    user_message=user_message,
+                )
+                new_conv_unsupported = (
+                    set(conv.active_unsupported_allergens or []) - prev_unsupported
+                )
+                if constraints.detected_unsupported_allergens:
+                    newly_prompted_allergens = (
+                        self._constraints.record_pending_allergen_consent(
+                            conversation=conv,
+                            user=user,
+                            turn_id=turn_id,
+                            detected_unsupported=constraints.detected_unsupported_allergens,
+                        )
+                    )
+                if new_conv_unsupported:
+                    # Mid-preview unsupported allergy disclosure invalidates any pending order confirmation (F-11).
+                    await db.execute(
+                        update(OrderConfirmation)
+                        .where(
+                            OrderConfirmation.user_id == user_id,
+                            OrderConfirmation.status == "PENDING",
+                        )
+                        .values(status="INVALIDATED")
+                    )
+                    self._gate.invalidate(
+                        conversation=conv,
+                        reason="UNSUPPORTED_ALLERGEN_DISCLOSED",
+                    )
+                    gate_eval = None
+                else:
+                    gate_eval = self._gate.evaluate_user_turn(
+                        conversation=conv,
+                        current_turn_id=turn_id,
+                        user_message=user_message,
+                    )
+                await db.commit()
+
+                # Snapshot fields cleanly before leaving this DB session.
+                clarification_msg = (
+                    constraints.clarification_message
+                    if constraints.clarification_required
+                    else None
+                )
+                gate_state_snapshot = dict(conv.confirmation_gate_state or {})
+
+        # Handle explicit F-11 allergen persistence consent resolution deterministically.
+        if allergen_consent_reply is not None and allergen_consent_reason is not None:
+            if allergen_consent_accept_tags:
+                # Persist to permanent profile using existing profile_service (locks `users` & invalidates PENDING confirmations).
+                async with self._session_factory() as db:
+                    live_user = await self._load_live_user(db, user_id=user_id)
+                    merged_profile_unsupported = sorted(
+                        set(live_user.unsupported_allergens or [])
+                        | set(allergen_consent_accept_tags)
+                    )
+                    await update_user_profile(
+                        db,
+                        live_user,
+                        ProfileUpdateRequest(
+                            unsupported_allergens=merged_profile_unsupported
+                        ),
+                    )
+                async with self._session_factory() as db:
+                    conv = await self._load_conversation(
+                        db,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        for_update=True,
+                    )
+                    self._constraints.resolve_allergen_consent_state(
+                        conversation=conv,
+                        decision="ACCEPTED",
+                    )
+                    if conv.active_confirmation_id is not None:
+                        self._gate.invalidate(
+                            conversation=conv,
+                            reason="PROFILE_ALLERGENS_UPDATED",
+                        )
+                    db.add(
+                        ConversationMessage(
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            role="assistant",
+                            content=allergen_consent_reply,
+                            message_metadata={
+                                "provider": self._provider.provider_name,
+                                "model": self._provider.model_name,
+                                "reason": allergen_consent_reason,
+                                "persisted_allergens": list(allergen_consent_accept_tags),
+                            },
+                        )
+                    )
+                    await db.commit()
+                await _record_agent_audit(
+                    session_factory=self._session_factory,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    tool_name="allergen_consent_accept",
+                    raw_args={"allergens": list(allergen_consent_accept_tags)},
+                    outcome_code="ACCEPTED",
+                )
+            else:
+                async with self._session_factory() as db:
+                    db.add(
+                        ConversationMessage(
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            role="assistant",
+                            content=allergen_consent_reply,
+                            message_metadata={
+                                "provider": self._provider.provider_name,
+                                "model": self._provider.model_name,
+                                "reason": allergen_consent_reason,
+                            },
+                        )
+                    )
+                    await db.commit()
+                if allergen_consent_reason == "allergen_consent_declined":
+                    await _record_agent_audit(
+                        session_factory=self._session_factory,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        tool_name="allergen_consent_decline",
+                        raw_args={},
+                        outcome_code="DECLINED",
+                    )
+
+            for chunk in _chunk_text(allergen_consent_reply):
+                yield SSEEvent(
+                    event="token",
+                    data={
+                        "conversation_id": str(conversation_id),
+                        "turn_id": str(turn_id),
+                        "text": chunk,
+                    },
+                )
+            yield SSEEvent(event="usage_summary", data=_make_usage_summary())
+            yield SSEEvent(
+                event="done",
+                data={
+                    "conversation_id": str(conversation_id),
+                    "turn_id": str(turn_id),
+                    "status": "completed",
+                    "stopped_reason": allergen_consent_reason,
+                },
             )
-            gate_state_snapshot = dict(conv.confirmation_gate_state or {})
+            return
 
         # Deterministic clarification short-circuit for ambiguous budget revision.
         if clarification_msg is not None:
@@ -878,7 +1065,7 @@ class GenieOrchestrator:
         # If user confirmed once on a high-value or profile-budget order without
         # acknowledging the warning, notify client immediately via confirmation_required.
         secondary_prompt_emitted = False
-        if gate_eval.secondary_prompt_message is not None:
+        if gate_eval is not None and gate_eval.secondary_prompt_message is not None:
             secondary_prompt_emitted = True
             yield SSEEvent(
                 event="confirmation_required",
@@ -956,7 +1143,11 @@ class GenieOrchestrator:
                         final_text = llm_response.text.strip()
                         if not final_text:
                             final_text = (
-                                gate_eval.secondary_prompt_message
+                                (
+                                    gate_eval.secondary_prompt_message
+                                    if gate_eval is not None
+                                    else None
+                                )
                                 or "I could not generate a response. Please try again."
                             )
                         break
@@ -1568,6 +1759,15 @@ class GenieOrchestrator:
                     final_text,
                     final_allergen_conflicts,
                 )
+                if newly_prompted_allergens:
+                    joined_new = ", ".join(newly_prompted_allergens)
+                    if "profile" not in final_text.lower() or "save" not in final_text.lower():
+                        final_text = (
+                            f"{final_text.rstrip()}\n\n"
+                            f"I am enforcing your {joined_new} allergy fail-closed for this conversation. "
+                            f"Would you like me to permanently save {joined_new} to your profile so it applies to future conversations too? "
+                            f"Reply 'Yes, save {joined_new} to my profile' or 'No, keep for this chat only'."
+                        )
                 surfaced_menu_dish_ids, grounded_recommended_dish_ids = (
                     _extract_grounded_menu_recommendations(final_text, menu_dishes_by_id)
                 )
@@ -1594,6 +1794,15 @@ class GenieOrchestrator:
                     )
                     await db.commit()
 
+                if newly_prompted_allergens:
+                    yield SSEEvent(
+                        event="allergen_consent_required",
+                        data={
+                            "conversation_id": str(conversation_id),
+                            "turn_id": str(turn_id),
+                            "pending_allergens": list(newly_prompted_allergens),
+                        },
+                    )
                 for chunk in _chunk_text(final_text):
                     yield SSEEvent(
                         event="token",

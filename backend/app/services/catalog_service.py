@@ -12,9 +12,11 @@ from fastapi import status
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.constants import CITY_CENTROIDS
 from app.core.errors import AppError
 from app.models.catalog import Dish, Restaurant
-from app.models.user import User
+from app.models.conversation import Conversation
+from app.models.user import User, UserAddress
 from app.schemas.catalog import (
     AppliedSearchFilters,
     MenuDishResponse,
@@ -25,7 +27,11 @@ from app.schemas.catalog import (
     RestaurantSearchResponse,
     RestaurantSummaryResponse,
 )
-from app.services.eta_service import ETAService
+from app.services.conversation_context import (
+    build_effective_safety_user,
+    resolve_conversation_constraints,
+)
+from app.services.eta_service import DeliveryDestination, ETAService
 from app.services.safety_service import SafetyGuardrailService
 
 CLOSED_RESTAURANT_NOTICE = "Restaurant is currently closed and not accepting orders."
@@ -62,12 +68,60 @@ async def search_restaurants(
         params.diet,
     )
 
-    destination = await ETAService.resolve_delivery_destination(
-        session,
-        user,
-        target_city=effective_city,
-        delivery_address_id=params.delivery_address_id,
-    )
+    if params.delivery_address_id is None and params.conversation_id is None:
+        # Single-query lookup for default address + latest conversation unsupported allergens (O(1) SQL).
+        latest_unsupported_subq = (
+            select(Conversation.active_unsupported_allergens)
+            .where(Conversation.user_id == User.id)
+            .order_by(
+                Conversation.updated_at.desc(),
+                Conversation.created_at.desc(),
+                Conversation.id.desc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
+        row = (
+            await session.execute(
+                select(UserAddress, latest_unsupported_subq)
+                .select_from(User)
+                .outerjoin(
+                    UserAddress,
+                    (UserAddress.user_id == User.id) & UserAddress.is_default.is_(True),
+                )
+                .where(User.id == user.id)
+            )
+        ).one_or_none()
+        default_address = row[0] if row is not None else None
+        conv_unsupported = list(row[1] or []) if row is not None and row[1] else []
+        effective_user = build_effective_safety_user(user, conv_unsupported)
+        if default_address is not None and default_address.city == effective_city:
+            destination = DeliveryDestination(
+                lat=default_address.lat,
+                lng=default_address.lng,
+                city=default_address.city,
+                source="default_address",
+                address_id=default_address.id,
+            )
+        else:
+            fallback_city = (
+                effective_city if effective_city in CITY_CENTROIDS else user.city
+            )
+            destination = ETAService.get_city_centroid_destination(fallback_city)
+    else:
+        conv_constraints = await resolve_conversation_constraints(
+            session,
+            user,
+            conversation_id=params.conversation_id,
+            fallback_to_latest=True,
+        )
+        effective_user = conv_constraints.effective_user
+        destination = await ETAService.resolve_delivery_destination(
+            session,
+            user,
+            target_city=effective_city,
+            delivery_address_id=params.delivery_address_id,
+        )
 
     stmt: Select[tuple[Restaurant]] = select(Restaurant).where(
         Restaurant.city == effective_city
@@ -162,7 +216,7 @@ async def search_restaurants(
             available_dish_count += 1
 
             assessment = SafetyGuardrailService.assess_dish_for_user(
-                user,
+                effective_user,  # type: ignore[arg-type]
                 dish,
                 effective_diet=effective_diet,
             )
@@ -269,6 +323,14 @@ async def get_restaurant_menu(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
+    conv_constraints = await resolve_conversation_constraints(
+        session,
+        user,
+        conversation_id=params.conversation_id,
+        fallback_to_latest=True,
+    )
+    effective_user = conv_constraints.effective_user
+
     destination = await ETAService.resolve_delivery_destination(
         session,
         user,
@@ -300,7 +362,10 @@ async def get_restaurant_menu(
     menu_items: list[MenuDishResponse] = []
 
     for dish in all_dishes:
-        assessment = SafetyGuardrailService.assess_dish_for_user(user, dish)
+        assessment = SafetyGuardrailService.assess_dish_for_user(
+            effective_user,  # type: ignore[arg-type]
+            dish,
+        )
         if dish.is_available:
             available_dish_count += 1
             if assessment.safe_for_user:

@@ -1,10 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 
 import {
   ApiErrorPayload,
+  CartState,
   CITY_CENTROIDS,
   DeliveryAddress,
   Diet,
@@ -33,6 +35,7 @@ export default function ProfilePage() {
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [cartDriftWarning, setCartDriftWarning] = useState<string | null>(null);
 
   // Address form state
   const [editingAddressId, setEditingAddressId] = useState<string | null>(null);
@@ -153,6 +156,19 @@ export default function ProfilePage() {
       setAllergens(updated.allergens);
       setUnsupportedText(updated.unsupported_allergens.join(", "));
       setProfileStatus("Profile preferences saved.");
+
+      // Check whether any existing cart items became incompatible after profile update (F-10).
+      setCartDriftWarning(null);
+      const cartRes = await fetch("/api/cart", { cache: "no-store" }).catch(() => null);
+      if (cartRes && cartRes.ok) {
+        const cartData = (await cartRes.json().catch(() => null)) as CartState | null;
+        if (cartData && cartData.items.length > 0 && !cartData.all_items_safe) {
+          const unsafeCount = cartData.items.filter((i) => !i.safe_for_user).length;
+          setCartDriftWarning(
+            `${unsafeCount} item(s) currently in your cart are no longer compatible with your updated dietary/allergen profile. Open Genie to remove them before ordering.`,
+          );
+        }
+      }
     } catch {
       setProfileError("Network error while saving profile.");
     } finally {
@@ -356,6 +372,21 @@ export default function ProfilePage() {
             className="mt-4 rounded-lg border border-emerald-500/50 bg-emerald-950/60 px-4 py-3 text-sm text-emerald-200"
           >
             {profileStatus}
+          </div>
+        )}
+        {cartDriftWarning && (
+          <div
+            role="alert"
+            aria-live="polite"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/50 bg-amber-950/60 px-4 py-3 text-sm text-amber-100"
+          >
+            <span>{cartDriftWarning}</span>
+            <Link
+              href="/genie"
+              className="rounded-md bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+            >
+              Review cart in Genie
+            </Link>
           </div>
         )}
 

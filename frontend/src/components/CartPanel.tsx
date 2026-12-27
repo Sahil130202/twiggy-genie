@@ -7,9 +7,13 @@ interface CartPanelProps {
   cart: CartState | null;
   activeMaxTotalInr: number | null;
   loading?: boolean;
+  mutating?: boolean;
   error?: string | null;
   onRefresh: () => void;
   onRequestPreview?: () => void;
+  onRemoveItem?: (dishId: string) => void;
+  onRemoveIncompatible?: () => void;
+  onClearCart?: () => void;
   previewDisabled?: boolean;
 }
 
@@ -17,23 +21,43 @@ export function CartPanel({
   cart,
   activeMaxTotalInr,
   loading = false,
+  mutating = false,
   error = null,
   onRefresh,
   onRequestPreview,
+  onRemoveItem,
+  onRemoveIncompatible,
+  onClearCart,
   previewDisabled = false,
 }: CartPanelProps) {
+  const hasIncompatibleItems = Boolean(
+    cart && cart.items.length > 0 && (!cart.all_items_safe || !cart.all_items_available),
+  );
+
   return (
     <section aria-label="Live cart" className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-white">Your Cart</h2>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="text-xs font-medium text-amber-300 hover:text-amber-200 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-        >
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
+        <div className="flex items-center gap-3">
+          {cart && cart.items.length > 0 && onClearCart && (
+            <button
+              type="button"
+              onClick={onClearCart}
+              disabled={loading || mutating}
+              className="text-xs font-medium text-red-300 hover:text-red-200 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400"
+            >
+              Clear cart
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading || mutating}
+            className="text-xs font-medium text-amber-300 hover:text-amber-200 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
       </div>
 
       {activeMaxTotalInr !== null && (
@@ -79,18 +103,32 @@ export function CartPanel({
             )}
           </div>
 
-          {(!cart.all_items_safe || !cart.all_items_available) && (
+          {hasIncompatibleItems && (
             <div
               role="alert"
-              className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
+              className="space-y-2 rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2.5 text-xs text-red-200"
             >
-              One or more items in your cart require attention before ordering (diet, allergen, or availability change).
+              <p>
+                One or more items in your cart are incompatible with your current dietary/allergen
+                profile or availability.
+              </p>
+              {onRemoveIncompatible && (
+                <button
+                  type="button"
+                  disabled={mutating || loading}
+                  onClick={onRemoveIncompatible}
+                  className="w-full rounded-md bg-red-500/80 px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-red-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-300"
+                >
+                  {mutating ? "Updating cart..." : "Remove incompatible items"}
+                </button>
+              )}
             </div>
           )}
 
           <ul className="divide-y divide-slate-800/80">
             {cart.items.map((item) => {
               const badge = safetyBadgeForAllergenStatus(item.allergen_status);
+              const itemIncompatible = !item.safe_for_user || !item.is_available;
               return (
                 <li key={item.dish_id} className="space-y-1.5 py-2.5 text-xs">
                   <div className="flex items-start justify-between gap-2">
@@ -102,9 +140,26 @@ export function CartPanel({
                         {formatCurrencyInr(item.unit_price_inr)} each · {item.veg_type}
                       </p>
                     </div>
-                    <span className="shrink-0 font-semibold text-white">
-                      {formatCurrencyInr(item.line_total_inr)}
-                    </span>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <span className="font-semibold text-white">
+                        {formatCurrencyInr(item.line_total_inr)}
+                      </span>
+                      {onRemoveItem && (
+                        <button
+                          type="button"
+                          disabled={mutating || loading}
+                          onClick={() => onRemoveItem(item.dish_id)}
+                          aria-label={`Remove ${item.dish_name} from cart`}
+                          className={`text-[11px] font-medium transition disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+                            itemIncompatible
+                              ? "text-red-300 underline hover:text-red-200"
+                              : "text-slate-400 hover:text-red-300"
+                          }`}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap gap-1.5">
@@ -170,7 +225,7 @@ export function CartPanel({
           {onRequestPreview && (
             <button
               type="button"
-              disabled={previewDisabled || !cart.all_items_safe || !cart.all_items_available}
+              disabled={previewDisabled || mutating || !cart.all_items_safe || !cart.all_items_available}
               onClick={onRequestPreview}
               className="w-full rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300"
             >

@@ -10,6 +10,7 @@ import { ConfirmationCard } from "@/components/ConfirmationCard";
 import { OrderTrackerPanel } from "@/components/OrderTrackerPanel";
 import { ToolTrace } from "@/components/ToolTrace";
 import { buildAddDishActionPayload, buildMenuFetchPath } from "@/lib/catalogActions";
+import { DisplayTurn, hydrateTurnsFromMessages } from "@/lib/conversationHydration";
 import { consumeSSEStream } from "@/lib/sse";
 import {
   describeToolResult,
@@ -17,6 +18,7 @@ import {
   formatCurrencyInr,
 } from "@/lib/toolFormatters";
 import {
+  ActiveConfirmationState,
   ApiErrorPayload,
   CartState,
   ConfirmationPreviewPayload,
@@ -26,115 +28,18 @@ import {
   MenuDishItem,
   MenuRestaurantInfo,
   OrderRecord,
+  PendingAllergenConsentState,
   RestaurantSearchItem,
   ToolTraceEntry,
   UsageSummaryPayload,
   UserProfile,
 } from "@/lib/types";
 
-interface DisplayTurn {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  streaming?: boolean;
-  error?: string | null;
-  tools?: ToolTraceEntry[];
-  restaurants?: RestaurantSearchItem[];
-  menu?: { restaurant: MenuRestaurantInfo; dishes: MenuDishItem[] } | null;
-  confirmation?: ConfirmationPreviewPayload | null;
-  confirmationStale?: boolean;
-  confirmationStaleReason?: string | null;
-  placedOrder?: OrderRecord | null;
-  usageSummary?: UsageSummaryPayload | null;
-}
-
 const STARTER_PROMPTS: ReadonlyArray<string> = [
   "Find me something vegetarian under ₹300",
   "Show top-rated open restaurants near me",
   "Check my cart",
 ];
-
-function hydrateTurnsFromMessages(messages: ConversationMessage[]): DisplayTurn[] {
-  const turns: DisplayTurn[] = [];
-  const toolBufferByTurn = new Map<string, ToolTraceEntry[]>();
-  const catalogByTurn = new Map<
-    string,
-    {
-      restaurants?: RestaurantSearchItem[];
-      menu?: { restaurant: MenuRestaurantInfo; dishes: MenuDishItem[] } | null;
-    }
-  >();
-
-  for (const msg of messages) {
-    if (msg.role === "tool") {
-      const meta = msg.metadata || {};
-      const toolName = typeof meta.tool_name === "string" ? meta.tool_name : "tool";
-      const isError = Boolean(meta.is_error);
-      const errorCode = typeof meta.error_code === "string" ? meta.error_code : null;
-      const latencyMs = typeof meta.latency_ms === "number" ? meta.latency_ms : null;
-
-      let parsedPayload: Record<string, unknown> | undefined;
-      try {
-        const parsed = JSON.parse(msg.content);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          parsedPayload = parsed as Record<string, unknown>;
-        }
-      } catch {
-        parsedPayload = undefined;
-      }
-
-      const list = toolBufferByTurn.get(msg.turn_id) ?? [];
-      list.push({
-        id: msg.id,
-        toolName,
-        summary: describeToolResult(toolName, isError, errorCode, parsedPayload),
-        status: isError ? "error" : "success",
-        errorCode,
-        latencyMs,
-        arguments:
-          meta.arguments && typeof meta.arguments === "object"
-            ? (meta.arguments as Record<string, unknown>)
-            : undefined,
-        payload: parsedPayload,
-      });
-      toolBufferByTurn.set(msg.turn_id, list);
-
-      if (!isError && parsedPayload) {
-        const existingCat = catalogByTurn.get(msg.turn_id) ?? {};
-        if (toolName === "search_restaurants" && Array.isArray(parsedPayload.restaurants)) {
-          existingCat.restaurants = parsedPayload.restaurants as RestaurantSearchItem[];
-        }
-        if (
-          toolName === "get_menu" &&
-          parsedPayload.restaurant &&
-          Array.isArray(parsedPayload.dishes)
-        ) {
-          existingCat.menu = {
-            restaurant: parsedPayload.restaurant as MenuRestaurantInfo,
-            dishes: parsedPayload.dishes as MenuDishItem[],
-          };
-        }
-        catalogByTurn.set(msg.turn_id, existingCat);
-      }
-      continue;
-    }
-
-    if (msg.role === "user") {
-      turns.push({ id: msg.id, role: "user", content: msg.content });
-    } else if (msg.role === "assistant") {
-      const cat = catalogByTurn.get(msg.turn_id);
-      turns.push({
-        id: msg.id,
-        role: "assistant",
-        content: msg.content,
-        tools: toolBufferByTurn.get(msg.turn_id) ?? [],
-        restaurants: cat?.restaurants,
-        menu: cat?.menu ?? null,
-      });
-    }
-  }
-  return turns;
-}
 
 export function GenieWorkspace() {
   const router = useRouter();
@@ -148,6 +53,7 @@ export function GenieWorkspace() {
 
   const [cart, setCart] = useState<CartState | null>(null);
   const [cartLoading, setCartLoading] = useState(false);
+  const [cartMutating, setCartMutating] = useState(false);
   const [cartError, setCartError] = useState<string | null>(null);
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -163,6 +69,9 @@ export function GenieWorkspace() {
     dishId: string;
     dishName: string;
   } | null>(null);
+  const [pendingAllergenConsent, setPendingAllergenConsent] =
+    useState<PendingAllergenConsentState | null>(null);
+  const [allergenConsentBusy, setAllergenConsentBusy] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
@@ -190,50 +99,61 @@ export function GenieWorkspace() {
     el.scrollTop = el.scrollHeight;
   }, []);
 
-  const refreshCart = useCallback(async () => {
-    setCartLoading(true);
-    setCartError(null);
-    try {
-      const res = await fetch("/api/cart", { cache: "no-store" });
-      if (res.status === 401) {
-        handleUnauthorized();
-        return;
+  const refreshCart = useCallback(
+    async (convIdOverride?: string | null) => {
+      setCartLoading(true);
+      setCartError(null);
+      try {
+        const effectiveConvId =
+          convIdOverride !== undefined ? convIdOverride : activeConversationId;
+        const url = effectiveConvId
+          ? `/api/cart?conversation_id=${encodeURIComponent(effectiveConvId)}`
+          : "/api/cart";
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+          setCartError(formatApiError(errData, "Could not load cart."));
+          return;
+        }
+        const data = (await res.json()) as CartState;
+        setCart(data);
+      } catch {
+        setCartError("Network error while refreshing cart.");
+      } finally {
+        setCartLoading(false);
       }
-      if (!res.ok) {
-        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
-        setCartError(formatApiError(errData, "Could not load cart."));
-        return;
-      }
-      const data = (await res.json()) as CartState;
-      setCart(data);
-    } catch {
-      setCartError("Network error while refreshing cart.");
-    } finally {
-      setCartLoading(false);
-    }
-  }, [handleUnauthorized]);
+    },
+    [activeConversationId, handleUnauthorized],
+  );
 
-  const refreshOrders = useCallback(async () => {
+  const refreshOrders = useCallback(async (): Promise<OrderRecord[]> => {
     setOrdersLoading(true);
     setOrdersError(null);
     try {
       const res = await fetch("/api/orders", { cache: "no-store" });
       if (res.status === 401) {
         handleUnauthorized();
-        return;
+        return [];
       }
       if (!res.ok) {
         const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
         setOrdersError(formatApiError(errData, "Could not load orders."));
-        return;
+        return [];
       }
       const data = (await res.json()) as { orders: OrderRecord[] };
-      setOrders(data.orders || []);
-      if (data.orders?.length && !selectedOrderId) {
-        setSelectedOrderId(data.orders[0].id);
+      const list = data.orders || [];
+      setOrders(list);
+      if (list.length && !selectedOrderId) {
+        setSelectedOrderId(list[0].id);
       }
+      return list;
     } catch {
       setOrdersError("Network error while refreshing orders.");
+      return [];
     } finally {
       setOrdersLoading(false);
     }
@@ -246,7 +166,8 @@ export function GenieWorkspace() {
       return [];
     }
     if (!res.ok) {
-      throw new Error("Failed to load conversations.");
+      const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+      throw new Error(formatApiError(errData, "Failed to load conversations."));
     }
     const data = (await res.json()) as { conversations: ConversationSummary[] };
     const list = data.conversations || [];
@@ -255,7 +176,7 @@ export function GenieWorkspace() {
   }, [handleUnauthorized]);
 
   const openConversation = useCallback(
-    async (conversationId: string) => {
+    async (conversationId: string, loadedOrders?: OrderRecord[]) => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
         abortControllerRef.current = null;
@@ -280,8 +201,19 @@ export function GenieWorkspace() {
           setGlobalError(formatApiError(errData, "Unable to open conversation."));
           return;
         }
-        const data = (await res.json()) as { messages: ConversationMessage[] };
-        setTurns(hydrateTurnsFromMessages(data.messages || []));
+        const data = (await res.json()) as {
+          messages: ConversationMessage[];
+          active_confirmation?: ActiveConfirmationState | null;
+          pending_allergen_consent?: PendingAllergenConsentState | null;
+        };
+        setTurns(
+          hydrateTurnsFromMessages(data.messages || [], {
+            activeConfirmation: data.active_confirmation ?? null,
+            orders: loadedOrders ?? orders,
+            describeTool: describeToolResult,
+          }),
+        );
+        setPendingAllergenConsent(data.pending_allergen_consent ?? null);
         shouldAutoScrollRef.current = true;
         try {
           window.sessionStorage.setItem("twiggy_active_conversation", conversationId);
@@ -294,7 +226,7 @@ export function GenieWorkspace() {
         setLoadingMessages(false);
       }
     },
-    [handleUnauthorized],
+    [handleUnauthorized, orders],
   );
 
   const createNewConversation = useCallback(async (): Promise<string | null> => {
@@ -314,71 +246,78 @@ export function GenieWorkspace() {
       setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
       setActiveConversationId(created.id);
       setTurns([]);
+      setPendingAllergenConsent(null);
       setMobileLeftOpen(false);
       try {
         window.sessionStorage.setItem("twiggy_active_conversation", created.id);
       } catch {
         // Ignore storage unavailability
       }
+      void refreshCart(created.id);
       composerInputRef.current?.focus();
       return created.id;
     } catch {
       setGlobalError("Network error while creating conversation.");
       return null;
     }
-  }, [handleUnauthorized]);
+  }, [handleUnauthorized, refreshCart]);
+
+  const bootstrapWorkspace = useCallback(async () => {
+    setBootstrapping(true);
+    setGlobalError(null);
+    try {
+      const profileRes = await fetch("/api/profile", { cache: "no-store" });
+      if (profileRes.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!profileRes.ok) {
+        const errData = (await profileRes.json().catch(() => null)) as ApiErrorPayload | null;
+        setGlobalError(
+          formatApiError(errData, "Unable to load your profile. Please sign in again."),
+        );
+        return;
+      }
+      const loadedProfile = (await profileRes.json()) as UserProfile;
+      setProfile(loadedProfile);
+
+      const [convList, , loadedOrders] = await Promise.all([
+        refreshConversations(),
+        refreshCart(null),
+        refreshOrders(),
+      ]);
+
+      let savedId: string | null = null;
+      try {
+        savedId = window.sessionStorage.getItem("twiggy_active_conversation");
+      } catch {
+        savedId = null;
+      }
+      const match =
+        (savedId && convList.find((c) => c.id === savedId)) || convList[0] || null;
+      if (match) {
+        await openConversation(match.id, loadedOrders);
+        void refreshCart(match.id);
+      }
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Unable to connect to Twiggy Genie. Please retry.",
+      );
+    } finally {
+      setBootstrapping(false);
+    }
+  }, [handleUnauthorized, openConversation, refreshCart, refreshConversations, refreshOrders]);
 
   useEffect(() => {
-    let active = true;
-    async function bootstrap() {
-      setBootstrapping(true);
-      try {
-        const profileRes = await fetch("/api/profile", { cache: "no-store" });
-        if (profileRes.status === 401) {
-          handleUnauthorized();
-          return;
-        }
-        if (!profileRes.ok) {
-          setGlobalError("Unable to load your profile. Please sign in again.");
-          return;
-        }
-        const loadedProfile = (await profileRes.json()) as UserProfile;
-        if (!active) return;
-        setProfile(loadedProfile);
-
-        const [convList] = await Promise.all([
-          refreshConversations(),
-          refreshCart(),
-          refreshOrders(),
-        ]);
-        if (!active) return;
-
-        let savedId: string | null = null;
-        try {
-          savedId = window.sessionStorage.getItem("twiggy_active_conversation");
-        } catch {
-          savedId = null;
-        }
-        const match =
-          (savedId && convList.find((c) => c.id === savedId)) || convList[0] || null;
-        if (match) {
-          await openConversation(match.id);
-        }
-      } catch {
-        if (active) {
-          setGlobalError("Unable to connect to Twiggy Genie. Please retry.");
-        }
-      } finally {
-        if (active) setBootstrapping(false);
-      }
-    }
-
-    bootstrap();
+    void bootstrapWorkspace();
     return () => {
-      active = false;
       abortControllerRef.current?.abort();
     };
-  }, [handleUnauthorized, openConversation, refreshCart, refreshConversations, refreshOrders]);
+    // Run once on workspace mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     scrollToBottomIfPinned();
@@ -622,6 +561,26 @@ export function GenieWorkspace() {
                   void refreshOrders();
                   break;
                 }
+                case "allergen_consent_required": {
+                  const pendingList = Array.isArray(data.pending_allergens)
+                    ? data.pending_allergens.map((item) => String(item))
+                    : [];
+                  const targetConvId =
+                    typeof data.conversation_id === "string"
+                      ? data.conversation_id
+                      : convId || "";
+                  if (pendingList.length > 0 && targetConvId) {
+                    setPendingAllergenConsent({
+                      status: "PENDING_CONSENT",
+                      pending_allergens: pendingList,
+                      conversation_id: targetConvId,
+                    });
+                    setLiveAnnouncement(
+                      `Confirm whether to save ${pendingList.join(", ")} allergy to your permanent profile.`,
+                    );
+                  }
+                  break;
+                }
                 case "usage_summary": {
                   patchAssistant((t) => ({
                     ...t,
@@ -640,6 +599,27 @@ export function GenieWorkspace() {
                 }
                 case "done": {
                   patchAssistant((t) => ({ ...t, streaming: false }));
+                  const stopped = typeof data.stopped_reason === "string" ? data.stopped_reason : "";
+                  if (
+                    stopped === "allergen_consent_accepted" ||
+                    stopped === "allergen_consent_declined"
+                  ) {
+                    setPendingAllergenConsent(null);
+                    if (stopped === "allergen_consent_accepted") {
+                      setTurns((prev) =>
+                        prev.map((t) =>
+                          t.confirmation
+                            ? {
+                                ...t,
+                                confirmationStale: true,
+                                confirmationStaleReason:
+                                  "Your allergy profile was updated. Please request a fresh preview.",
+                              }
+                            : t,
+                        ),
+                      );
+                    }
+                  }
                   break;
                 }
                 default:
@@ -691,7 +671,10 @@ export function GenieWorkspace() {
     setGlobalError(null);
     setCatalogActionBusy(true);
     try {
-      const path = buildMenuFetchPath(restaurantId);
+      const basePath = buildMenuFetchPath(restaurantId);
+      const path = activeConversationId
+        ? `${basePath}?conversation_id=${encodeURIComponent(activeConversationId)}`
+        : basePath;
       const res = await fetch(path, { cache: "no-store" });
       if (res.status === 401) {
         handleUnauthorized();
@@ -720,6 +703,163 @@ export function GenieWorkspace() {
       setGlobalError("Network error while loading restaurant menu.");
     } finally {
       setCatalogActionBusy(false);
+    }
+  }
+
+  function markConfirmationsStale(reason: string) {
+    setTurns((prev) =>
+      prev.map((t) =>
+        t.confirmation
+          ? {
+              ...t,
+              confirmationStale: true,
+              confirmationStaleReason: reason,
+            }
+          : t,
+      ),
+    );
+  }
+
+  async function handleRemoveCartItem(dishId: string) {
+    if (cartMutating) return;
+    setCartMutating(true);
+    setCartError(null);
+    try {
+      const res = await fetch(`/api/cart/items/${encodeURIComponent(dishId)}`, {
+        method: "DELETE",
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        setCartError(formatApiError(errData, "Could not remove item from cart."));
+        return;
+      }
+      const updated = (await res.json()) as CartState;
+      setCart(updated);
+      markConfirmationsStale(
+        "Your cart changed after this preview. Review a new preview to confirm.",
+      );
+      setLiveAnnouncement("Removed item from cart.");
+    } catch {
+      setCartError("Network error while removing item from cart.");
+    } finally {
+      setCartMutating(false);
+    }
+  }
+
+  async function handleRemoveIncompatibleItems() {
+    if (cartMutating) return;
+    setCartMutating(true);
+    setCartError(null);
+    try {
+      const res = await fetch("/api/cart/remove-incompatible", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation_id: activeConversationId }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        setCartError(formatApiError(errData, "Could not clean up incompatible items."));
+        return;
+      }
+      const updated = (await res.json()) as CartState;
+      setCart(updated);
+      markConfirmationsStale(
+        "Incompatible items were removed from your cart. Request a fresh preview to confirm.",
+      );
+      setLiveAnnouncement("Removed incompatible items from your cart.");
+    } catch {
+      setCartError("Network error while removing incompatible items.");
+    } finally {
+      setCartMutating(false);
+    }
+  }
+
+  async function handleClearCart() {
+    if (cartMutating) return;
+    setCartMutating(true);
+    setCartError(null);
+    try {
+      const res = await fetch("/api/cart", { method: "DELETE" });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        setCartError(formatApiError(errData, "Could not clear cart."));
+        return;
+      }
+      const updated = (await res.json()) as CartState;
+      setCart(updated);
+      markConfirmationsStale("Your cart was cleared. Add items and preview again.");
+      setLiveAnnouncement("Cart cleared.");
+    } catch {
+      setCartError("Network error while clearing cart.");
+    } finally {
+      setCartMutating(false);
+    }
+  }
+
+  async function handleAllergenConsentDecision(decision: "accept" | "decline") {
+    if (!pendingAllergenConsent || allergenConsentBusy) return;
+    setAllergenConsentBusy(true);
+    setGlobalError(null);
+    try {
+      const res = await fetch(
+        `/api/conversations/${encodeURIComponent(pendingAllergenConsent.conversation_id)}/allergen-consent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            decision,
+            allergens: pendingAllergenConsent.pending_allergens,
+          }),
+        },
+      );
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as ApiErrorPayload | null;
+        setGlobalError(
+          formatApiError(errData, "Could not save your allergy preference decision."),
+        );
+        return;
+      }
+      const data = (await res.json()) as {
+        profile_unsupported_allergens: string[];
+      };
+      setPendingAllergenConsent(null);
+      if (decision === "accept") {
+        setProfile((prev) =>
+          prev
+            ? { ...prev, unsupported_allergens: data.profile_unsupported_allergens }
+            : prev,
+        );
+        markConfirmationsStale(
+          "Your allergy profile was updated. Request a fresh preview before ordering.",
+        );
+        void refreshCart(activeConversationId);
+        setLiveAnnouncement("Saved allergy to your permanent profile.");
+      } else {
+        setLiveAnnouncement(
+          "Allergy kept for this conversation only; permanent profile unchanged.",
+        );
+      }
+      void refreshConversations();
+    } catch {
+      setGlobalError("Network error while recording allergy consent.");
+    } finally {
+      setAllergenConsentBusy(false);
     }
   }
 
@@ -984,12 +1124,16 @@ export function GenieWorkspace() {
             cart={cart}
             activeMaxTotalInr={activeMaxTotalInr}
             loading={cartLoading}
+            mutating={cartMutating}
             error={cartError}
             onRefresh={() => void refreshCart()}
             onRequestPreview={() => {
               setMobileRightOpen(false);
               void sendMessage("Please preview my current order.");
             }}
+            onRemoveItem={(dishId) => void handleRemoveCartItem(dishId)}
+            onRemoveIncompatible={() => void handleRemoveIncompatibleItems()}
+            onClearCart={() => void handleClearCart()}
             previewDisabled={isStreaming}
           />
         ) : (
@@ -1074,11 +1218,59 @@ export function GenieWorkspace() {
         {globalError && (
           <div
             role="alert"
-            className="mx-4 mt-3 rounded-lg border border-red-500/40 bg-red-950/50 px-4 py-2.5 text-xs text-red-200"
+            className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/50 px-4 py-2.5 text-xs text-red-200"
           >
-            {globalError}
+            <span>{globalError}</span>
+            <button
+              type="button"
+              onClick={() => void bootstrapWorkspace()}
+              className="rounded-md border border-red-400/50 px-2.5 py-1 text-[11px] font-semibold text-red-100 hover:bg-red-900/60"
+            >
+              Retry
+            </button>
           </div>
         )}
+
+        {pendingAllergenConsent &&
+          pendingAllergenConsent.status === "PENDING_CONSENT" &&
+          pendingAllergenConsent.pending_allergens.length > 0 && (
+            <section
+              aria-label="Permanent allergy profile consent"
+              role="region"
+              className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/50 bg-sky-950/50 px-4 py-3 text-xs text-sky-100"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-white">
+                  Save{" "}
+                  <strong>{pendingAllergenConsent.pending_allergens.join(", ")}</strong>{" "}
+                  allergy to your permanent profile?
+                </p>
+                <p className="mt-0.5 text-[11px] text-sky-200/85">
+                  This restriction is already enforced fail-closed in this conversation. Saving it
+                  to your profile will protect all future conversations, cart actions, and orders
+                  (and invalidate any pending order preview).
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={allergenConsentBusy || isStreaming}
+                  onClick={() => void handleAllergenConsentDecision("accept")}
+                  className="rounded-md bg-amber-400 px-3 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                >
+                  Save to my profile
+                </button>
+                <button
+                  type="button"
+                  disabled={allergenConsentBusy || isStreaming}
+                  onClick={() => void handleAllergenConsentDecision("decline")}
+                  className="rounded-md border border-slate-600 px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:border-slate-400 disabled:opacity-50"
+                >
+                  Keep for this chat only
+                </button>
+              </div>
+            </section>
+          )}
 
         {pendingCartReplace && (
           <div

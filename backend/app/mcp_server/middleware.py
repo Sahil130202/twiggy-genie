@@ -31,6 +31,7 @@ from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from app.core.errors import AppError
+from app.core.rate_limit import is_trusted_proxy_ip
 from app.core.security import decode_and_verify_token, extract_bearer_token
 from app.mcp_server.context import (
     MCPRequestContext,
@@ -58,10 +59,10 @@ def _get_client_ip_from_scope(
     scope: Scope,
     trusted_proxy_ips: frozenset[str],
 ) -> str:
-    """Resolve client IP from ASGI scope without trusting arbitrary X-Forwarded-For."""
+    """Resolve client IP from ASGI scope without trusting arbitrary X-Forwarded-For (F-23)."""
     client = scope.get("client")
     peer_ip = client[0] if client and client[0] else "unknown"
-    if peer_ip not in trusted_proxy_ips:
+    if not is_trusted_proxy_ip(peer_ip, trusted_proxy_ips):
         return peer_ip
 
     xff = _get_header(scope, b"x-forwarded-for") or ""
@@ -70,7 +71,7 @@ def _get_client_ip_from_scope(
 
     hops = [part.strip() for part in xff.split(",") if part.strip()]
     for hop in reversed(hops):
-        if hop not in trusted_proxy_ips:
+        if not is_trusted_proxy_ip(hop, trusted_proxy_ips):
             return hop
     return hops[0] if hops else peer_ip
 

@@ -253,3 +253,112 @@ export function buildSecurityHeaders(): SecurityHeaderEntry[] {
     },
   ];
 }
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_IP_TOKEN_RE = /^[0-9a-fA-F:.]{2,45}$/;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_RE.test(value.trim());
+}
+
+export type PaginationParseResult =
+  | { ok: true; queryString: string }
+  | { ok: false; code: "VALIDATION_ERROR"; message: string };
+
+/**
+ * Validate and serialize bounded `limit` & `offset` query params for BFF list routes (F-23).
+ */
+export function buildValidatedPaginationQuery(
+  searchParams: URLSearchParams,
+  options: { maxLimit: number; maxOffset?: number } = { maxLimit: 100 },
+): PaginationParseResult {
+  const maxLimit = options.maxLimit;
+  const maxOffset = options.maxOffset ?? 100_000;
+  const out = new URLSearchParams();
+
+  const rawLimit = searchParams.get("limit");
+  if (rawLimit !== null && rawLimit !== "") {
+    if (!/^\d+$/.test(rawLimit)) {
+      return {
+        ok: false,
+        code: "VALIDATION_ERROR",
+        message: `limit must be an integer between 1 and ${maxLimit}.`,
+      };
+    }
+    const parsed = Number.parseInt(rawLimit, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > maxLimit) {
+      return {
+        ok: false,
+        code: "VALIDATION_ERROR",
+        message: `limit must be an integer between 1 and ${maxLimit}.`,
+      };
+    }
+    out.set("limit", String(parsed));
+  }
+
+  const rawOffset = searchParams.get("offset");
+  if (rawOffset !== null && rawOffset !== "") {
+    if (!/^\d+$/.test(rawOffset)) {
+      return {
+        ok: false,
+        code: "VALIDATION_ERROR",
+        message: `offset must be an integer between 0 and ${maxOffset}.`,
+      };
+    }
+    const parsed = Number.parseInt(rawOffset, 10);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > maxOffset) {
+      return {
+        ok: false,
+        code: "VALIDATION_ERROR",
+        message: `offset must be an integer between 0 and ${maxOffset}.`,
+      };
+    }
+    out.set("offset", String(parsed));
+  }
+
+  const serialized = out.toString();
+  return { ok: true, queryString: serialized ? `?${serialized}` : "" };
+}
+
+/**
+ * Construct safe upstream forwarding headers (`X-Request-Id` and trusted-proxy-only `X-Forwarded-For`) (F-23).
+ *
+ * Security invariants:
+ * - Never trusts or forwards arbitrary incoming `X-Forwarded-For` unless `TRUST_PROXY_HEADERS === "true"`.
+ * - Strips invalid/non-IP tokens and newlines to prevent header injection.
+ * - Always attaches a clean `X-Request-Id` for end-to-end correlation.
+ */
+export function buildUpstreamForwardingHeaders(
+  incomingHeaders: Headers,
+  env: BffSecurityEnv = process.env,
+): { headers: Record<string, string>; requestId: string } {
+  const rawReqId = incomingHeaders.get("x-request-id")?.trim() || "";
+  const requestId = SAFE_REQUEST_ID_RE.test(rawReqId)
+    ? rawReqId
+    : crypto.randomUUID().replace(/-/g, "");
+
+  const out: Record<string, string> = {
+    "X-Request-Id": requestId,
+  };
+
+  if (env.TRUST_PROXY_HEADERS === "true") {
+    const rawXff = incomingHeaders.get("x-forwarded-for") || "";
+    const validHops = rawXff
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => SAFE_IP_TOKEN_RE.test(part));
+
+    if (validHops.length > 0) {
+      out["X-Forwarded-For"] = validHops.join(", ");
+    } else {
+      const realIp = incomingHeaders.get("x-real-ip")?.trim() || "";
+      if (SAFE_IP_TOKEN_RE.test(realIp)) {
+        out["X-Forwarded-For"] = realIp;
+      }
+    }
+  }
+
+  return { headers: out, requestId };
+}

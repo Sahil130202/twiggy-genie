@@ -20,6 +20,7 @@ the transparent demo pricing policy (`delivery_fee_inr = 0`, `tax_inr = 0`,
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import uuid
 
 from fastapi import status
@@ -39,11 +40,16 @@ from app.schemas.cart import (
     CartItemUpdateRequest,
     CartResponse,
 )
+from app.services.conversation_context import (
+    build_effective_safety_user,
+    resolve_conversation_constraints,
+)
 from app.services.safety_service import SafetyGuardrailService
 
 REASON_RESTAURANT_CLOSED = "RESTAURANT_CLOSED"
 REASON_DISH_UNAVAILABLE = "DISH_UNAVAILABLE"
 REASON_DIFFERENT_RESTAURANT_IN_CART = "DIFFERENT_RESTAURANT_IN_CART"
+REASON_CART_CONTAINS_INCOMPATIBLE_ITEMS = "CART_CONTAINS_INCOMPATIBLE_ITEMS"
 REASON_REQUEST_BUDGET_EXCEEDED = "REQUEST_BUDGET_EXCEEDED"
 REASON_QUANTITY_LIMIT_EXCEEDED = "QUANTITY_LIMIT_EXCEEDED"
 
@@ -334,15 +340,48 @@ async def get_cart(
     session: AsyncSession,
     user: User,
     *,
+    conversation_id: uuid.UUID | None = None,
     high_value_threshold_inr: int = 2000,
 ) -> CartResponse:
-    """Read the authenticated user's cart with live DB prices and safety revalidation."""
-    cart = (
-        await session.execute(select(Cart).where(Cart.user_id == user.id))
-    ).scalar_one_or_none()
+    """Read the authenticated user's cart with live DB prices and safety revalidation (O(1) queries)."""
+    if conversation_id is not None:
+        conv_constraints = await resolve_conversation_constraints(
+            session,
+            user,
+            conversation_id=conversation_id,
+            fallback_to_latest=False,
+        )
+        effective_user = conv_constraints.effective_user
+        cart = (
+            await session.execute(select(Cart).where(Cart.user_id == user.id))
+        ).scalar_one_or_none()
+    else:
+        latest_unsupported_subq = (
+            select(Conversation.active_unsupported_allergens)
+            .where(Conversation.user_id == User.id)
+            .order_by(
+                Conversation.updated_at.desc(),
+                Conversation.created_at.desc(),
+                Conversation.id.desc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
+        row = (
+            await session.execute(
+                select(Cart, latest_unsupported_subq)
+                .select_from(User)
+                .outerjoin(Cart, Cart.user_id == User.id)
+                .where(User.id == user.id)
+            )
+        ).one_or_none()
+        cart = row[0] if row is not None else None
+        conv_unsupported = list(row[1] or []) if row is not None and row[1] else []
+        effective_user = build_effective_safety_user(user, conv_unsupported)
+
     return await _hydrate_cart_response(
         session,
-        user,
+        effective_user,  # type: ignore[arg-type]
         cart,
         high_value_threshold_inr=high_value_threshold_inr,
     )
@@ -350,56 +389,20 @@ async def get_cart(
 
 async def _resolve_server_conversation_constraints(
     session: AsyncSession,
-    user_id: uuid.UUID,
+    user: User,
     *,
     conversation_id: uuid.UUID | None,
     client_max_total_inr: int | None,
 ) -> tuple[int | None, list[str]]:
-    """Resolve authoritative persisted spending cap & unsupported allergens from PostgreSQL (F-12).
-
-    Security invariants:
-    - Never trusts browser-supplied `max_total_inr` as authoritative when a persisted
-      conversation cap exists in PostgreSQL.
-    - Client input can only tighten (`min(server_cap, client_cap)`), NEVER increase
-      or bypass the persisted server cap.
-    - Cross-user or nonexistent explicit `conversation_id` fails cleanly with 404.
-    - Even if a client omits `conversation_id`, checks the user's most recently updated
-      conversation so stripping `conversation_id` cannot bypass an active cap.
-    """
-    conv: Conversation | None
-    if conversation_id is not None:
-        conv = (
-            await session.execute(
-                select(Conversation).where(
-                    Conversation.id == conversation_id,
-                    Conversation.user_id == user_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if conv is None:
-            raise AppError(
-                code="RESOURCE_NOT_FOUND",
-                message="Conversation not found.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
-    else:
-        conv = (
-            await session.execute(
-                select(Conversation)
-                .where(Conversation.user_id == user_id)
-                .order_by(
-                    Conversation.updated_at.desc(),
-                    Conversation.created_at.desc(),
-                    Conversation.id.desc(),
-                )
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-
-    server_cap = conv.active_max_total_inr if conv is not None else None
-    conv_unsupported = (
-        list(conv.active_unsupported_allergens or []) if conv is not None else []
+    """Resolve authoritative persisted spending cap & unsupported allergens from PostgreSQL (F-11, F-12)."""
+    resolved = await resolve_conversation_constraints(
+        session,
+        user,
+        conversation_id=conversation_id,
+        fallback_to_latest=True,
     )
+    server_cap = resolved.active_max_total_inr
+    conv_unsupported = list(resolved.conversation_unsupported_allergens)
 
     if server_cap is not None and client_max_total_inr is not None:
         effective_cap: int | None = min(server_cap, client_max_total_inr)
@@ -418,20 +421,7 @@ def _validate_dish_orderable_with_conversation_allergens(
     extra_unsupported_allergens: list[str],
 ) -> None:
     """Enforce open restaurant, available dish, and SafetyGuardrailService incl. active chat allergens."""
-    if not extra_unsupported_allergens:
-        _validate_dish_orderable_for_cart(user, dish, restaurant)
-        return
-
-    from types import SimpleNamespace
-
-    effective_user = SimpleNamespace(
-        id=user.id,
-        diet=user.diet,
-        allergens=list(user.allergens or []),
-        unsupported_allergens=sorted(
-            set(user.unsupported_allergens or []) | set(extra_unsupported_allergens)
-        ),
-    )
+    effective_user = build_effective_safety_user(user, extra_unsupported_allergens)
     _validate_dish_orderable_for_cart(effective_user, dish, restaurant)  # type: ignore[arg-type]
 
 
@@ -448,11 +438,12 @@ async def add_cart_item(
         effective_max_total_inr, conv_unsupported = (
             await _resolve_server_conversation_constraints(
                 session,
-                locked_user.id,
+                locked_user,
                 conversation_id=payload.conversation_id,
                 client_max_total_inr=payload.max_total_inr,
             )
         )
+        effective_user = build_effective_safety_user(locked_user, conv_unsupported)
         dish, restaurant = await _load_dish_with_restaurant(session, payload.dish_id)
 
         # Validate restaurant open, dish available, and SafetyGuardrailService BEFORE
@@ -527,18 +518,53 @@ async def add_cart_item(
                     },
                 )
 
-            # Compute authoritative prospective total from live DB prices.
+            # Batch-load existing other dishes to enforce F-10 drift guard AND live pricing in 1 query.
             other_dish_ids = [
                 item.dish_id for item in existing_items if item.dish_id != dish.id
             ]
             other_prices: dict[str, int] = {}
             if other_dish_ids:
-                price_rows = (
-                    await session.execute(
-                        select(Dish.id, Dish.price).where(Dish.id.in_(other_dish_ids))
+                other_dishes = list(
+                    (
+                        await session.execute(
+                            select(Dish).where(Dish.id.in_(other_dish_ids))
+                        )
                     )
-                ).all()
-                other_prices = {row[0]: int(row[1]) for row in price_rows}
+                    .scalars()
+                    .all()
+                )
+                incompatible_dish_ids: list[str] = []
+                incompatible_reasons: dict[str, str] = {}
+                for other_dish in other_dishes:
+                    other_prices[other_dish.id] = int(other_dish.price)
+                    assessment = SafetyGuardrailService.assess_dish_for_user(
+                        effective_user,  # type: ignore[arg-type]
+                        other_dish,
+                    )
+                    if not assessment.safe_for_user:
+                        incompatible_dish_ids.append(other_dish.id)
+                        incompatible_reasons[other_dish.id] = (
+                            assessment.reason_code or "DIET_BLOCKED"
+                        )
+                    elif not other_dish.is_available:
+                        incompatible_dish_ids.append(other_dish.id)
+                        incompatible_reasons[other_dish.id] = REASON_DISH_UNAVAILABLE
+
+                if incompatible_dish_ids:
+                    incompatible_dish_ids.sort()
+                    raise AppError(
+                        code=REASON_CART_CONTAINS_INCOMPATIBLE_ITEMS,
+                        message=(
+                            "Your cart contains items that are no longer compatible with your "
+                            "current dietary/allergen profile or availability. Please remove "
+                            "incompatible items or clear/replace your cart before adding more items."
+                        ),
+                        status_code=status.HTTP_409_CONFLICT,
+                        details={
+                            "incompatible_dish_ids": incompatible_dish_ids,
+                            "reasons": incompatible_reasons,
+                        },
+                    )
 
             prospective_total_inr = dish.price * new_target_qty + sum(
                 other_prices[item.dish_id] * item.quantity
@@ -570,7 +596,7 @@ async def add_cart_item(
 
     return await _hydrate_cart_response(
         session,
-        locked_user,
+        effective_user,  # type: ignore[arg-type]
         cart,
         high_value_threshold_inr=high_value_threshold_inr,
     )
@@ -590,11 +616,12 @@ async def update_cart_item_quantity(
         effective_max_total_inr, conv_unsupported = (
             await _resolve_server_conversation_constraints(
                 session,
-                locked_user.id,
+                locked_user,
                 conversation_id=payload.conversation_id,
                 client_max_total_inr=payload.max_total_inr,
             )
         )
+        effective_user = build_effective_safety_user(locked_user, conv_unsupported)
         cart = await _get_locked_cart(session, locked_user.id)
         if cart is None:
             raise AppError(
@@ -650,7 +677,111 @@ async def update_cart_item_quantity(
 
     return await _hydrate_cart_response(
         session,
-        locked_user,
+        effective_user,  # type: ignore[arg-type]
+        cart,
+        high_value_threshold_inr=high_value_threshold_inr,
+    )
+
+
+async def remove_incompatible_cart_items(
+    session: AsyncSession,
+    user: User,
+    *,
+    conversation_id: uuid.UUID | None = None,
+    high_value_threshold_inr: int = 2000,
+) -> CartResponse:
+    """Atomically remove all cart items that fail live safety or availability checks (F-10).
+
+    Preserves safe, available items; clears `cart.restaurant_id` if emptied;
+    increments `cart.version` and invalidates `PENDING` confirmations whenever
+    at least one item is removed.
+    """
+    user_id = user.id
+    needs_cart_reload = False
+    try:
+        locked_user = await _lock_and_reload_user(session, user_id)
+        resolved = await resolve_conversation_constraints(
+            session,
+            locked_user,
+            conversation_id=conversation_id,
+            fallback_to_latest=True,
+        )
+        # Snapshot plain safety user view so a no-op rollback never expires attributes.
+        effective_user = SimpleNamespace(
+            id=locked_user.id,
+            diet=locked_user.diet,
+            allergens=list(locked_user.allergens or []),
+            unsupported_allergens=list(resolved.effective_unsupported_allergens),
+            city=locked_user.city,
+            budget_inr=locked_user.budget_inr,
+            max_spice_level=locked_user.max_spice_level,
+        )
+        cart = await _get_locked_cart(session, user_id)
+
+        if cart is not None:
+            existing_items = await _get_locked_cart_items(session, cart.id)
+            if existing_items:
+                dish_ids = [item.dish_id for item in existing_items]
+                dish_rows = (
+                    await session.execute(
+                        select(Dish, Restaurant)
+                        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+                        .where(Dish.id.in_(dish_ids))
+                    )
+                ).all()
+                dish_map = {d.id: (d, r) for d, r in dish_rows}
+
+                removed_any = False
+                remaining_count = 0
+                for item in existing_items:
+                    pair = dish_map.get(item.dish_id)
+                    if pair is None:
+                        await session.delete(item)
+                        removed_any = True
+                        continue
+                    dish, rest = pair
+                    assessment = SafetyGuardrailService.assess_dish_for_user(
+                        effective_user,  # type: ignore[arg-type]
+                        dish,
+                    )
+                    if (
+                        not assessment.safe_for_user
+                        or not dish.is_available
+                        or not rest.is_open
+                    ):
+                        await session.delete(item)
+                        removed_any = True
+                    else:
+                        remaining_count += 1
+
+                if removed_any:
+                    if remaining_count == 0:
+                        cart.restaurant_id = None
+                    cart.version += 1
+                    cart.updated_at = datetime.now(timezone.utc)
+                    await _invalidate_pending_confirmations(session, user_id)
+                    await session.commit()
+                else:
+                    await session.rollback()
+                    needs_cart_reload = True
+            else:
+                await session.rollback()
+                needs_cart_reload = True
+        else:
+            await session.rollback()
+            needs_cart_reload = True
+    except Exception:
+        await session.rollback()
+        raise
+
+    if needs_cart_reload:
+        cart = (
+            await session.execute(select(Cart).where(Cart.user_id == user_id))
+        ).scalar_one_or_none()
+
+    return await _hydrate_cart_response(
+        session,
+        effective_user,  # type: ignore[arg-type]
         cart,
         high_value_threshold_inr=high_value_threshold_inr,
     )

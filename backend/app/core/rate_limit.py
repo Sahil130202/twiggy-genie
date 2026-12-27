@@ -12,6 +12,7 @@ Provides:
 
 import asyncio
 from collections import OrderedDict, deque
+import ipaddress
 import logging
 import math
 import threading
@@ -63,15 +64,40 @@ return {1, 0}
 """
 
 
-def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
-    """Resolve client IP without trusting arbitrary X-Forwarded-For headers.
+def is_trusted_proxy_ip(
+    ip_str: str,
+    trusted_proxy_ips: frozenset[str],
+) -> bool:
+    """Return True if `ip_str` matches an exact IP or CIDR network in `trusted_proxy_ips` (F-23)."""
+    if not ip_str or not trusted_proxy_ips:
+        return False
+    if ip_str in trusted_proxy_ips:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in trusted_proxy_ips:
+        if "/" not in entry:
+            continue
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if addr in network:
+            return True
+    return False
 
-    X-Forwarded-For is consulted ONLY when the direct socket peer IP is explicitly
-    listed in trusted_proxy_ips. When trusted, walks right-to-left to pick the
-    first untrusted client hop.
+
+def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
+    """Resolve client IP without trusting arbitrary X-Forwarded-For headers (F-23).
+
+    X-Forwarded-For is consulted ONLY when the direct socket peer IP matches an
+    exact IP or CIDR range in `trusted_proxy_ips`. When trusted, walks right-to-left
+    to pick the first untrusted client hop.
     """
     peer_ip = request.client.host if request.client and request.client.host else "unknown"
-    if peer_ip not in trusted_proxy_ips:
+    if not is_trusted_proxy_ip(peer_ip, trusted_proxy_ips):
         return peer_ip
 
     xff = request.headers.get("x-forwarded-for", "")
@@ -80,7 +106,7 @@ def get_client_ip(request: Request, trusted_proxy_ips: frozenset[str]) -> str:
 
     hops = [part.strip() for part in xff.split(",") if part.strip()]
     for hop in reversed(hops):
-        if hop not in trusted_proxy_ips:
+        if not is_trusted_proxy_ip(hop, trusted_proxy_ips):
             return hop
     return hops[0] if hops else peer_ip
 

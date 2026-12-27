@@ -30,6 +30,7 @@ class OrderPreviewRequest(BaseModel):
 
     delivery_address_id: uuid.UUID | None = None
     max_total_inr: int | None = Field(default=None, gt=0, le=10_000_000)
+    conversation_id: uuid.UUID | None = None
 
 
 class PreviewAddressSummary(BaseModel):
@@ -92,6 +93,7 @@ class OrderPlaceRequest(BaseModel):
     confirmation_id: uuid.UUID
     high_value_ack: bool = False
     budget_override_ack: bool = False
+    conversation_id: uuid.UUID | None = None
 
 
 class OrderCancelRequest(BaseModel):
