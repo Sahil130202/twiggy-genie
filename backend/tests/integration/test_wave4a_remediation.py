@@ -27,7 +27,7 @@ from app.core.rate_limit import (
 )
 from app.main import create_app
 from app.mcp_server.audit import sanitize_tool_args
-from app.services.backup_crypto import encrypt_stream, sha256_file
+from app.services.backup_crypto import encrypt_stream, sha256_file, sign_backup_manifest
 import app.services.offsite_backup as offsite_mod
 from app.services.offsite_backup import prune_offsite_backups
 
@@ -493,8 +493,9 @@ def test_a06_cloud_offsite_pruning_verifies_manifest_sha256_gcm_and_timestamp(
     def _create_backup(name: str, uploaded_at: datetime, *, corrupt: bool = False, write_manifest: bool = True) -> None:
         arc = bucket_dir / name
         buf = io.BytesIO()
+        plaintext = f"dump-payload-{name}".encode() * 200
         encrypt_stream(
-            io.BytesIO(f"dump-payload-{name}".encode() * 200),
+            io.BytesIO(plaintext),
             buf,
             passphrase,
             key_id="prod-2026-q4",
@@ -505,14 +506,16 @@ def test_a06_cloud_offsite_pruning_verifies_manifest_sha256_gcm_and_timestamp(
             raw[-5] ^= 0xFF
         arc.write_bytes(bytes(raw))
         if write_manifest:
-            manifest = {
-                "filename": name,
-                "sha256": sha256_file(str(arc)),
-                "size_bytes": len(raw),
-                "format": "TWIGGYGCM2",
-                "key_id": "prod-2026-q4",
-                "uploaded_at": uploaded_at.isoformat(),
-            }
+            manifest = sign_backup_manifest(
+                filename=name,
+                sha256=sha256_file(str(arc)),
+                size_bytes=len(raw),
+                format="TWIGGYGCM2",
+                key_id="prod-2026-q4",
+                plaintext_bytes=len(plaintext),
+                uploaded_at=uploaded_at.isoformat(),
+                passphrase=passphrase,
+            )
             (bucket_dir / f"{name}.manifest.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )

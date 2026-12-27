@@ -24,9 +24,9 @@ Use [docker-compose.prod.yml](file:///Users/sahilnayak/Desktop/India%20AI%20Open
 | Endpoint | Checks | Purpose |
 | :--- | :--- | :--- |
 | `GET /livez` | Process event loop only (no DB or Redis) | Liveness probe — prevents restart loops during transient dependency blips. |
-| `GET /readyz` | PostgreSQL `SELECT 1` + Redis `PING` + memory/eviction telemetry | Readiness probe — drains traffic (`503`) if PostgreSQL or Redis is unreachable. |
+| `GET /readyz` | PostgreSQL `SELECT 1` + Redis write-readiness probe (`SET NX PX 5000` + `DELETE`) + read-only memory/eviction telemetry | Readiness probe — drains traffic (`503`) if PostgreSQL or Redis is unreachable, OOM, or `READONLY`. |
 | `GET /health` | PostgreSQL `SELECT 1` | Backward-compatible health check retained from Phase 1. |
-| `GET /metrics` | Prometheus text exposition (guarded by optional `METRICS_BEARER_TOKEN` + proxy CIDR allowlist) | Exposes Redis memory utilization, evictions, availability (`twiggy_redis_up`), and rate-limiter counters/errors. |
+| `GET /metrics` | Strictly read-only Prometheus text exposition (`INFO memory`/`stats`/`replication` + in-process counters; **zero Redis writes**; guarded by `METRICS_BEARER_TOKEN` + proxy CIDR allowlist) | Survives Redis OOM, `READONLY`, and connection loss with HTTP `200`, exposing `twiggy_redis_up`, `twiggy_redis_readonly`, `twiggy_redis_oom_saturated`, memory utilization, evictions, and rate-limiter counters/errors. |
 
 ---
 
@@ -96,9 +96,15 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.services.backup_crypto rekey 
 ```
 After rotating all retained backups and updating `BACKUP_KEY_ID` + `BACKUP_ENCRYPTION_KEY` in the scheduler environment, verify with `restore_drill.sh` before retiring the old key from `BACKUP_KEYRING_JSON`.
 
+### Authenticated Off-Site Backup Manifests (`TWIGGYMANIFEST1` — Wave 4A.1)
+- Every off-site archive uploaded via `offsite_backup.py` writes a paired `.manifest.json` using the `TWIGGYMANIFEST1` format (`manifest_version`, `filename`, `sha256`, `size_bytes`, `format`, `key_id`, `plaintext_bytes`, `uploaded_at`, `mac_alg="HMAC-SHA256"`, `mac_salt`, `mac`).
+- The MAC key is derived from the `key_id` passphrase via **PBKDF2-HMAC-SHA256** (`600,000` iterations) with a domain-separated salt (`TWIGGYMANIFEST1\x00 || random_16B_salt`) followed by **HKDF-SHA256** (`info="twiggy-backup-manifest-hmac-v1"`), guaranteeing cryptographic independence from AES-256-GCM archive keys and nonces.
+- The HMAC authenticates the canonical UTF-8 JSON (`sort_keys=True, separators=(",", ":")`) of all metadata fields and is strictly bound to the archive's object filename, byte size, SHA-256 digest, format, `key_id`, and `plaintext_bytes`.
+- **Key Rotation & Recovery Implications:** Retain historical passphrases in `BACKUP_KEYRING_JSON` for as long as older backups and their `TWIGGYMANIFEST1` manifests remain in off-site storage. When rotating backups with `backup_crypto rekey`, re-upload the rekeyed archive via `offsite_backup.py upload` so a fresh manifest is signed under the new `key_id` before retiring the old key from `BACKUP_KEYRING_JSON`. Unauthenticated legacy manifests are never accepted as authenticated and never drive destructive retention pruning.
+
 ### Scheduled Backups & Off-Site Upload (`O-3`, `O-4`)
 - Install [twiggy-backup.service](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-backup.service) + [twiggy-backup.timer](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/systemd/twiggy-backup.timer) (or [twiggy-ops.cron](file:///Users/sahilnayak/Desktop/India%20AI%20Open/infra/cron/twiggy-ops.cron)).
-- `scheduled_backup.sh` enforces non-blocking exclusive `flock` overlap protection (exit `4` + structured JSON telemetry on overlap), runs `backup_postgres.sh`, optionally uploads to `OFFSITE_BACKUP_URI` (`s3://bucket/prefix`, `gs://bucket/prefix`, or `file:///mnt/offsite`), verifies SHA-256 + full AES-256-GCM authenticity **after upload**, and prunes old archives while **strictly retaining at least 3 verified backups** and **never pruning local backups if off-site upload failed**.
+- `scheduled_backup.sh` enforces non-blocking exclusive `flock` overlap protection (exit `4` + structured JSON telemetry on overlap), runs `backup_postgres.sh`, optionally uploads to `OFFSITE_BACKUP_URI` (`s3://bucket/prefix`, `gs://bucket/prefix`, or `file:///mnt/offsite`), verifies **both** the archive (SHA-256 + full AES-256-GCM) **and** the `TWIGGYMANIFEST1` manifest HMAC **after upload**, and prunes old archives while **strictly retaining at least 3 cryptographically verified backups**, aborting safely if cloud downloads fail, and **never pruning local backups if off-site upload failed**.
 
 ---
 

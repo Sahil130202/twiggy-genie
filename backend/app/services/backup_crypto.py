@@ -33,23 +33,47 @@ Security properties:
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
 import struct
 import sys
-from typing import BinaryIO
+from typing import BinaryIO, Mapping
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 MAGIC_V1 = b"TWIGGYGCM1"
 MAGIC_V2 = b"TWIGGYGCM2"
 MAGIC = MAGIC_V1  # Backward-compatible export for existing imports/tests.
+
+MANIFEST_VERSION = "TWIGGYMANIFEST1"
+MANIFEST_MAC_ALG = "HMAC-SHA256"
+MANIFEST_KDF_DOMAIN = b"TWIGGYMANIFEST1\x00"
+MANIFEST_HKDF_INFO = b"twiggy-backup-manifest-hmac-v1"
+MANIFEST_CANONICAL_PREFIX = b"TWIGGYMANIFEST1\n"
+MANIFEST_SIGNED_FIELDS = frozenset(
+    {
+        "manifest_version",
+        "filename",
+        "sha256",
+        "size_bytes",
+        "format",
+        "key_id",
+        "plaintext_bytes",
+        "uploaded_at",
+        "mac_alg",
+        "mac_salt",
+    }
+)
+_UNSET = object()
 
 SALT_LEN = 16
 NONCE_LEN = 12
@@ -59,6 +83,9 @@ MIN_PASSPHRASE_LENGTH = 16
 MAX_KEY_ID_LEN = 128
 
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_HEX_32_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ARCHIVE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.dump\.gcm$")
 
 _HEADER_V1_BODY_STRUCT = struct.Struct(f"!{SALT_LEN}s{NONCE_LEN}sI")
 _HEADER_V2_KEYLEN_STRUCT = struct.Struct("!H")
@@ -116,6 +143,261 @@ def _derive_key(passphrase: str, salt: bytes) -> bytes:
         iterations=PBKDF2_ITERATIONS,
     )
     return kdf.derive(cleaned.encode("utf-8"))
+
+
+def _derive_manifest_mac_key(passphrase: str, salt: bytes) -> bytes:
+    """Derive a dedicated HMAC-SHA256 manifest authentication key domain-separated from AES-GCM keys.
+
+    Uses a domain-prefixed PBKDF2 salt (`TWIGGYMANIFEST1\\x00 || salt`) followed by HKDF-SHA256
+    with info `twiggy-backup-manifest-hmac-v1` so manifest MAC keys can never collide with or
+    reuse archive AES-256-GCM encryption keys or nonces.
+    """
+    if len(salt) != SALT_LEN:
+        raise BackupCryptoError("Invalid manifest salt length.")
+    master_key = _derive_key(passphrase, MANIFEST_KDF_DOMAIN + salt)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=MANIFEST_HKDF_INFO,
+    )
+    return hkdf.derive(master_key)
+
+
+def _select_passphrase_for_key_id(
+    key_id: str | None,
+    passphrase: str | None,
+    keyring: dict[str, str] | None,
+) -> str:
+    """Resolve passphrase for a manifest or archive `key_id` using keyring and/or primary key."""
+    if key_id is not None:
+        if keyring and key_id in keyring:
+            return keyring[key_id]
+        if passphrase is not None and passphrase.strip():
+            return passphrase
+        if keyring is not None:
+            raise BackupCryptoError(
+                f"No passphrase found in keyring for key_id={key_id!r}."
+            )
+        raise BackupCryptoError("No backup encryption key provided.")
+
+    if passphrase is not None and passphrase.strip():
+        return passphrase
+    if keyring and "default" in keyring:
+        return keyring["default"]
+    raise BackupCryptoError("No backup encryption key provided.")
+
+
+def _validate_manifest_uploaded_at(raw_ts: object) -> datetime:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        raise BackupCryptoError("Backup manifest uploaded_at must be a non-empty ISO-8601 string.")
+    try:
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise BackupCryptoError("Backup manifest uploaded_at is not valid ISO-8601.") from exc
+    if parsed.tzinfo is None:
+        raise BackupCryptoError("Backup manifest uploaded_at must include timezone offset (UTC).")
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_manifest_filename(filename: object) -> str:
+    if (
+        not isinstance(filename, str)
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or not _SAFE_ARCHIVE_FILENAME_RE.match(filename)
+    ):
+        raise BackupCryptoError(f"Invalid archive filename in backup manifest: {filename!r}.")
+    return filename
+
+
+def _canonical_manifest_bytes(signed_payload: Mapping[str, object]) -> bytes:
+    """Deterministic canonical UTF-8 JSON representation for manifest HMAC calculation."""
+    canonical = json.dumps(
+        dict(signed_payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return MANIFEST_CANONICAL_PREFIX + canonical
+
+
+def sign_backup_manifest(
+    *,
+    filename: str,
+    sha256: str,
+    size_bytes: int,
+    format: str,
+    key_id: str | None,
+    plaintext_bytes: int,
+    uploaded_at: str,
+    passphrase: str | None = None,
+    keyring: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Create a canonically serialized, HMAC-SHA256 authenticated `TWIGGYMANIFEST1` manifest."""
+    validated_filename = _validate_manifest_filename(filename)
+    if not isinstance(sha256, str) or not _HEX_64_RE.match(sha256):
+        raise BackupCryptoError("Backup manifest sha256 must be a 64-character lowercase hex string.")
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+        raise BackupCryptoError("Backup manifest size_bytes must be a positive integer.")
+    if isinstance(plaintext_bytes, bool) or not isinstance(plaintext_bytes, int) or plaintext_bytes < 0:
+        raise BackupCryptoError("Backup manifest plaintext_bytes must be a non-negative integer.")
+    if format not in ("TWIGGYGCM1", "TWIGGYGCM2"):
+        raise BackupCryptoError(f"Unsupported backup format for manifest: {format!r}.")
+    if format == "TWIGGYGCM2":
+        if not isinstance(key_id, str):
+            raise BackupCryptoError("TWIGGYGCM2 manifest requires a non-empty key_id.")
+        validated_key_id: str | None = validate_key_id(key_id)
+    else:
+        validated_key_id = validate_key_id(key_id) if isinstance(key_id, str) else None
+    _validate_manifest_uploaded_at(uploaded_at)
+
+    resolved_passphrase = _select_passphrase_for_key_id(
+        validated_key_id, passphrase, keyring
+    )
+    salt = secrets.token_bytes(SALT_LEN)
+    signed_payload: dict[str, object] = {
+        "manifest_version": MANIFEST_VERSION,
+        "filename": validated_filename,
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "format": format,
+        "key_id": validated_key_id,
+        "plaintext_bytes": plaintext_bytes,
+        "uploaded_at": uploaded_at,
+        "mac_alg": MANIFEST_MAC_ALG,
+        "mac_salt": salt.hex(),
+    }
+    mac_key = _derive_manifest_mac_key(resolved_passphrase, salt)
+    mac_hex = hmac.new(
+        mac_key, _canonical_manifest_bytes(signed_payload), hashlib.sha256
+    ).hexdigest()
+    return {**signed_payload, "mac": mac_hex}
+
+
+def verify_backup_manifest(
+    manifest: object,
+    *,
+    passphrase: str | None = None,
+    keyring: dict[str, str] | None = None,
+    expected_filename: str | None = None,
+    expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
+    expected_format: str | None = None,
+    expected_key_id: object = _UNSET,
+    expected_plaintext_bytes: int | None = None,
+) -> dict[str, object]:
+    """Cryptographically verify a `TWIGGYMANIFEST1` manifest and bind it to archive metadata.
+
+    Rejects unauthenticated legacy manifests, extra/missing fields, invalid types,
+    wrong/unknown keys, tampered metadata (including `uploaded_at`, `filename`, `sha256`,
+    `size_bytes`, `key_id`, `format`, `plaintext_bytes`, `manifest_version`, `mac`),
+    and manifests copied onto a different archive object.
+    """
+    if not isinstance(manifest, dict):
+        raise BackupCryptoError("Backup manifest must be a JSON object.")
+
+    expected_keys = MANIFEST_SIGNED_FIELDS | {"mac"}
+    actual_keys = set(manifest.keys())
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        raise BackupCryptoError(
+            f"Unauthenticated or malformed backup manifest (missing={missing}, extra={extra})."
+        )
+
+    if manifest.get("manifest_version") != MANIFEST_VERSION:
+        raise BackupCryptoError(
+            f"Unsupported or unauthenticated manifest_version={manifest.get('manifest_version')!r} "
+            f"(expected {MANIFEST_VERSION!r})."
+        )
+    if manifest.get("mac_alg") != MANIFEST_MAC_ALG:
+        raise BackupCryptoError(
+            f"Unsupported manifest mac_alg={manifest.get('mac_alg')!r}."
+        )
+
+    mac_salt_hex = manifest.get("mac_salt")
+    provided_mac = manifest.get("mac")
+    if not isinstance(mac_salt_hex, str) or not _HEX_32_RE.match(mac_salt_hex):
+        raise BackupCryptoError("Backup manifest mac_salt must be 32 lowercase hex chars.")
+    if not isinstance(provided_mac, str) or not _HEX_64_RE.match(provided_mac):
+        raise BackupCryptoError("Backup manifest mac must be 64 lowercase hex chars.")
+
+    filename = _validate_manifest_filename(manifest.get("filename"))
+    sha256_val = manifest.get("sha256")
+    if not isinstance(sha256_val, str) or not _HEX_64_RE.match(sha256_val):
+        raise BackupCryptoError("Backup manifest sha256 must be 64 lowercase hex chars.")
+
+    size_bytes = manifest.get("size_bytes")
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+        raise BackupCryptoError("Backup manifest size_bytes must be a positive integer.")
+
+    plaintext_bytes = manifest.get("plaintext_bytes")
+    if (
+        isinstance(plaintext_bytes, bool)
+        or not isinstance(plaintext_bytes, int)
+        or plaintext_bytes < 0
+    ):
+        raise BackupCryptoError("Backup manifest plaintext_bytes must be a non-negative integer.")
+
+    fmt = manifest.get("format")
+    if fmt not in ("TWIGGYGCM1", "TWIGGYGCM2"):
+        raise BackupCryptoError(f"Invalid backup manifest format={fmt!r}.")
+
+    key_id = manifest.get("key_id")
+    if fmt == "TWIGGYGCM2":
+        if not isinstance(key_id, str):
+            raise BackupCryptoError("TWIGGYGCM2 backup manifest requires string key_id.")
+        key_id = validate_key_id(key_id)
+    elif key_id is not None:
+        if not isinstance(key_id, str):
+            raise BackupCryptoError("Invalid key_id type in backup manifest.")
+        key_id = validate_key_id(key_id)
+
+    _validate_manifest_uploaded_at(manifest.get("uploaded_at"))
+
+    resolved_passphrase = _select_passphrase_for_key_id(key_id, passphrase, keyring)
+    salt = bytes.fromhex(mac_salt_hex)
+    signed_payload = {k: manifest[k] for k in MANIFEST_SIGNED_FIELDS}
+    mac_key = _derive_manifest_mac_key(resolved_passphrase, salt)
+    expected_mac = hmac.new(
+        mac_key, _canonical_manifest_bytes(signed_payload), hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_mac.encode("ascii"), provided_mac.encode("ascii")):
+        raise BackupCryptoError(
+            "Backup manifest HMAC-SHA256 authentication failed: wrong key or tampered metadata."
+        )
+
+    # Bind verified manifest strictly to archive object name and verified archive properties.
+    if expected_filename is not None and filename != expected_filename:
+        raise BackupCryptoError(
+            f"Backup manifest filename mismatch: manifest={filename!r}, object={expected_filename!r}."
+        )
+    if expected_sha256 is not None and sha256_val != expected_sha256:
+        raise BackupCryptoError(
+            f"Backup manifest sha256 mismatch: manifest={sha256_val}, archive={expected_sha256}."
+        )
+    if expected_size_bytes is not None and size_bytes != expected_size_bytes:
+        raise BackupCryptoError(
+            f"Backup manifest size_bytes mismatch: manifest={size_bytes}, archive={expected_size_bytes}."
+        )
+    if expected_format is not None and fmt != expected_format:
+        raise BackupCryptoError(
+            f"Backup manifest format mismatch: manifest={fmt!r}, archive={expected_format!r}."
+        )
+    if expected_key_id is not _UNSET and key_id != expected_key_id:
+        raise BackupCryptoError(
+            f"Backup manifest key_id mismatch: manifest={key_id!r}, archive={expected_key_id!r}."
+        )
+    if expected_plaintext_bytes is not None and plaintext_bytes != expected_plaintext_bytes:
+        raise BackupCryptoError(
+            f"Backup manifest plaintext_bytes mismatch: manifest={plaintext_bytes}, archive={expected_plaintext_bytes}."
+        )
+
+    return dict(manifest)
 
 
 def _chunk_nonce(base_nonce: bytes, chunk_index: int) -> bytes:
