@@ -566,7 +566,29 @@ Following approval of Wave 2C (`acde715`, `38e1a82`) and the read-only Wave 3 au
 - **Alembic & Compose**: `0004_add_revoked_tokens (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), historical `eval/results/*`, and `backend/alembic/` untouched.
 
-**Status**: Mandatory milestones **M1–M6** and production-hardening waves **Wave 1**, **Wave 2A/2B/2C**, **Wave 3A/3B/3C**, and **Wave 4A (A-01 through A-12)** are implemented and verified locally against PostgreSQL `16.16`, Redis `7` (`noeviction`), live Next.js, live FastAPI, and headless Chromium. Cloud staging/production provisioning remains required prior to production cutover.
+**Status**: Mandatory milestones **M1–M6** and production-hardening waves **Wave 1**, **Wave 2A/2B/2C**, **Wave 3A/3B/3C**, **Wave 4A (A-01 through A-12)**, and **Wave 4A.1** are implemented and verified locally against PostgreSQL `16.16`, Redis `7` (`noeviction`), live Next.js, live FastAPI, and headless Chromium. Cloud staging/production provisioning remains required prior to production cutover.
+
+---
+
+## 17. Production-Hardening Wave 4A.1 — Final Targeted Remediation
+
+Following Wave 4A (`3ee8fd7`), three narrowly scoped follow-up concerns were resolved in three grouped commits (`6a40e2e`, `4b4bedf`, `332978f`):
+
+- **Task A — Cryptographically Authenticated Off-Site Backup Manifests (`6a40e2e`, `backup_crypto.py`, `offsite_backup.py`, `docs/OPERATIONS.md`)**:
+  - Introduced the versioned `TWIGGYMANIFEST1` manifest format authenticating canonical JSON (`sort_keys=True, separators=(",", ":")`) over `manifest_version`, `filename`, `sha256`, `size_bytes`, `format`, `key_id`, `plaintext_bytes`, `uploaded_at`, `mac_alg`, and `mac_salt` with a dedicated **HMAC-SHA256** key derived via domain-separated **PBKDF2-HMAC-SHA256** (`600,000` iterations, salt `TWIGGYMANIFEST1\x00 || random_16B_salt`) + **HKDF-SHA256** (`info="twiggy-backup-manifest-hmac-v1"`), never reusing AES-256-GCM archive keys or nonces.
+  - Enforced four-gate off-site verification across `upload_and_verify_backup`, `download_and_verify_backup`, and `prune_offsite_backups` (`file://`, `s3://`, `gs://`): (1) `TWIGGYMANIFEST1` HMAC-SHA256 + `BACKUP_KEYRING_JSON` support, (2) archive object filename & byte-size binding, (3) SHA-256 digest match, and (4) full AES-256-GCM archive authentication. Unauthenticated legacy manifests are never accepted as authenticated and never drive destructive pruning; non-404 cloud download failures abort pruning immediately before any deletion executes.
+- **Task B — Prometheus `/metrics` Survives Redis Failures Without Redis Writes (`4b4bedf`, `rate_limit.py`, `main.py`)**:
+  - Removed `check_redis_write_readiness()` from `GET /metrics` completely so scrapes perform **zero Redis writes**.
+  - Updated `collect_redis_telemetry()` to read `INFO memory`, `INFO stats`, and `INFO replication` read-only and combined it with passive write-error tracking from `RateLimiterMetrics` (updated by normal rate-limit checks and `/readyz`). `GET /metrics` now always returns HTTP `200` (when authenticated with `METRICS_BEARER_TOKEN`; `404` when unset in production; `401` on wrong/missing token) during Healthy, Redis OOM, `READONLY` replica, and Redis connection-loss states while accurately exporting `twiggy_redis_up`, `twiggy_redis_readonly`, `twiggy_redis_oom_saturated`, memory metrics, and rate-limiter error/503 counters. `/livez` remains independent of Redis (`200`), and `/readyz` continues performing the live write-readiness probe (`503` on OOM/`READONLY`/outage).
+- **Task C — Frontend Cart Optimistic Concurrency & Conflict Recovery (`332978f`, `schemas/cart.py`, `api/cart.py`, BFF cart routes, `catalogActions.ts`, `cartConcurrency.ts`, `CartPanel.tsx`, `GenieWorkspace.tsx`, `cart_concurrency.spec.ts`)**:
+  - Propagated authoritative `cart.version` (including `version = 0` for initially empty carts; omitted only when unloaded) as `expected_version` across add, replace, remove item, remove incompatible items, and clear cart mutations.
+  - Handled `409 CART_VERSION_CONFLICT` without blind retries: refreshes authoritative cart state from `GET /api/cart`, renders a non-blocking conflict banner (`data-testid="cart-conflict-banner"`) in `CartPanel`, marks prior order previews stale, and reports refresh failures honestly without false success.
+
+### Wave 4A.1 Verification Results
+- **Backend `pytest` (PostgreSQL `16.16` + Redis `7` `noeviction`)**: **`349 passed`**, `0 failed`, `0 skipped` (`113.10s`).
+- **Playwright Chromium E2E (`run_playwright_e2e.sh`)**: **`4 passed`** (`cart_concurrency.spec.ts` `1/1` + `twiggy_e2e.spec.ts` `2/2` in `4.5s` + `expiry_and_replay.spec.ts` `1/1` in `5.0s`); `eval_users_before=402 == eval_users_after=402`, `e2e_db_remaining=0`.
+- **Frontend unit tests, typecheck, build & audit**: **`35/35 passed`**, `tsc --noEmit` (`0` errors), `next build` (`19/19` routes), `npm audit` (**`found 0 vulnerabilities`**).
+- **Standalone guardrails, Alembic, Promtool, Compose & Dependencies**: **`15/15` guardrails**, `alembic current` (`0005_wave3_db_constraints_and_indexes (head)`), `alembic check` (`No new upgrade operations detected.`), `promtool check rules infra/monitoring/alerts.yml` (`SUCCESS: 5 rules found`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`), `bash -n infra/scripts/*.sh` (`PASS`), `pip-audit` runtime deps (`No known vulnerabilities found`), dataset SHA-256 & `eval/` untouched.
 
 ---
 
