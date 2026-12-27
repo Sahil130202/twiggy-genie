@@ -12,6 +12,37 @@ Users interact with **Genie**—a multi-turn conversational web agent—or conne
 
 ---
 
+## Submission Quick-Reference
+
+### Feature Status
+| Milestone | Status | Verification Evidence |
+|---|---|---|
+| **M1 — Auth, User Profiles & `POST /api/eval/token`** | **Complete** | Argon2id, HS256 JWT + server-side revocation (`revoked_tokens`), address CRUD, `/api/eval/token` |
+| **M2 — Commerce API (Catalog, Cart, Orders & Lifecycle)** | **Complete** | 120 restaurants, 3,000 dishes, single-restaurant cart with `expected_version`, transactional orders & cancellation |
+| **M3 — Remote MCP Server (`/mcp`, 8 Required Tools)** | **Complete** | Official `mcp==1.30.0` Streamable HTTP: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order` |
+| **M4A/B — Genie AI Agent & Next.js Web UI** | **Complete** | Live `gemini-3.5-flash-lite` via MCP-only bridge, SSE streaming, tool trace, confirmation cards, live cart & order tracker |
+| **M5 — Backend-Enforced Safety Guardrails** | **Complete** | `15/15` standalone guardrail suite (`eval.guardrail_suite`), fail-closed allergens, Jain `NULL` block, prompt-injection defense |
+| **M6 — Evaluation Framework & 40-Intent Benchmark** | **Complete** | Unchanged dataset & graders, baseline + hardened live Gemini runs preserved in `eval/` |
+| **Production Hardening (Waves 1–5.1)** | **Complete** | `349` backend tests, `35` frontend tests, `4` Playwright Chromium E2E, `TWIGGYGCM2`/`TWIGGYMANIFEST1` backups, Redis `noeviction` + fail-closed, local staging rehearsal passed |
+| **Bonus (Voice / Hinglish / External MCP Kit)** | **Not Implemented** | Deferred after completing all mandatory M1–M6 milestones |
+
+### Test Logins & Evaluator Access
+- **Interactive Web App:** Open `/register` to create a fresh account in seconds (or sign in via `/login`). No real personal data or email verification is required. No hardcoded default admin password is shipped in source control for security.
+- **Automated Evaluator Token (`POST /api/eval/token`):** On evaluation environments, creates a fresh isolated user per call without prior signup:
+  ```bash
+  curl -sS -X POST "<BACKEND_URL>/api/eval/token" \
+    -H "Content-Type: application/json" \
+    -d '{"diet":"veg","allergens":["peanut"],"city":"Hyderabad","budget":500}'
+  ```
+- **Security Guarantee:** `POST /api/eval/token` is automatically disabled (`403`) in strict `production`/`staging` modes unless explicitly opted in with a strong `EVAL_TOKEN_HEADER_SECRET`.
+
+### AI Usage Log
+- **Development tooling:** Built incrementally using **Google Antigravity** (planner/executor workflow) across independently verified milestones — architecture docs, FastAPI backend, SQLAlchemy/Alembic schema, MCP server, Next.js frontend, automated tests, and deployment configs were reviewed and verified via live test execution against PostgreSQL 16, Redis 7, and Chromium.
+- **Runtime AI model:** **Google Gemini (`gemini-3.5-flash-lite`)** via `google-genai==3.12.0`, strictly sandboxed behind the authenticated `/mcp` server and deterministic M5 backend guardrails.
+- **No fabricated data or metrics:** Dataset (`data/twiggy_genie_v1/`), M6 graders, and reported evaluation/test counts reflect exact unmodified files and executed test runs.
+
+---
+
 ## 2. Technology Choices & Project Structure
 
 | Layer | Stack (Phase 5A / M4A Complete) |

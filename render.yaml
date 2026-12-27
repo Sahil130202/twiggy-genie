@@ -1,0 +1,43 @@
+# Render Free Tier Blueprint — FastAPI + MCP Backend (₹0, no credit card required)
+# Pair with:
+# - Neon Postgres (free forever, 1 GB, pg_trgm supported) -> set DATABASE_URL (postgresql+asyncpg://...&ssl=require)
+# - Upstash Redis (free forever, 250 MB, TLS rediss://)    -> set REDIS_URL
+# - Vercel Hobby (free forever, Next.js frontend)          -> set BACKEND_INTERNAL_URL & APP_ORIGIN
+services:
+  - type: web
+    name: twiggy-genie-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /livez
+    autoDeploy: true
+    envVars:
+      - key: ENVIRONMENT
+        value: evaluation
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: RATE_LIMIT_BACKEND
+        value: redis
+      - key: RATE_LIMIT_REDIS_FAILURE_MODE
+        value: fail_closed
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: ENABLE_EVAL_TOKEN_ENDPOINT
+        value: "true"
+      - key: TRUSTED_PROXY_IPS
+        value: ""
+      - key: METRICS_BEARER_TOKEN
+        generateValue: true
