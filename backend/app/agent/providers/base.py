@@ -11,29 +11,22 @@ from typing import Any, Literal, TypeVar
 
 import httpx
 
+from app.core.logging import redact_log_text
+
 MessageRole = Literal["user", "assistant", "tool"]
 _T = TypeVar("_T")
 
 TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
-    re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}\b"),
-    re.compile(r"\bsk-(?:proj-|ant-)?[0-9A-Za-z\-_]{12,}\b"),
-    re.compile(r"\beyJ[0-9A-Za-z\-_]+\.[0-9A-Za-z\-_]+\.[0-9A-Za-z\-_]+\b"),
-)
-
 
 def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
-    """Scrub explicit secret values and common API key/JWT patterns from text."""
+    """Scrub explicit secret values and all API key/JWT/URL credential patterns from text (A-10)."""
     redacted = text
     for secret in secrets:
         cleaned = secret.strip()
         if cleaned and len(cleaned) >= 4:
             redacted = redacted.replace(cleaned, "[REDACTED]")
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return redact_log_text(redacted)
 
 
 def clone_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:

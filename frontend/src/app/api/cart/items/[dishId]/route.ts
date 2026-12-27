@@ -32,9 +32,20 @@ export async function DELETE(
       { status: 422 },
     );
   }
+  const rawVersion = request.nextUrl.searchParams.get("expected_version");
+  let querySuffix = "";
+  if (rawVersion !== null && rawVersion !== "") {
+    if (!/^[1-9]\d*$/.test(rawVersion)) {
+      return NextResponse.json(
+        { error: { code: "VALIDATION_ERROR", message: "expected_version must be a positive integer." } },
+        { status: 422 },
+      );
+    }
+    querySuffix = `?expected_version=${encodeURIComponent(rawVersion)}`;
+  }
   return proxyAuthenticatedRequest(
     request,
-    `/api/cart/items/${encodeURIComponent(dishId)}`,
+    `/api/cart/items/${encodeURIComponent(dishId)}${querySuffix}`,
     "DELETE",
   );
 }

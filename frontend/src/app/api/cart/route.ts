@@ -22,5 +22,19 @@ export async function GET(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
+  const rawVersion = request.nextUrl.searchParams.get("expected_version");
+  if (rawVersion !== null && rawVersion !== "") {
+    if (!/^[1-9]\d*$/.test(rawVersion)) {
+      return NextResponse.json(
+        { error: { code: "VALIDATION_ERROR", message: "expected_version must be a positive integer." } },
+        { status: 422 },
+      );
+    }
+    return proxyAuthenticatedRequest(
+      request,
+      `/api/cart?expected_version=${encodeURIComponent(rawVersion)}`,
+      "DELETE",
+    );
+  }
   return proxyAuthenticatedRequest(request, "/api/cart", "DELETE");
 }

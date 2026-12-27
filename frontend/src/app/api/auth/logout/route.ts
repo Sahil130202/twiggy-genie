@@ -22,16 +22,34 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   );
 
   if (token) {
-    // Best-effort server-side JWT revocation (F-08); always clear cookie afterwards.
-    await fetch(`${getBackendBaseUrl()}/api/auth/logout`, {
-      method: "POST",
-      headers: {
-        ...forwardingHeaders,
-        Authorization: `Bearer ${token}`,
-      },
-      cache: "no-store",
-      signal: AbortSignal.timeout(getUpstreamTimeoutMs()),
-    }).catch(() => {});
+    // Best-effort server-side JWT revocation (F-08); log structured warning on failure (never log token).
+    try {
+      const upstream = await fetch(`${getBackendBaseUrl()}/api/auth/logout`, {
+        method: "POST",
+        headers: {
+          ...forwardingHeaders,
+          Authorization: `Bearer ${token}`,
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(getUpstreamTimeoutMs()),
+      });
+      if (!upstream.ok && upstream.status !== 401) {
+        console.warn(
+          JSON.stringify({
+            event: "bff_logout_revocation_failed",
+            request_id: requestId,
+            upstream_status: upstream.status,
+          }),
+        );
+      }
+    } catch {
+      console.warn(
+        JSON.stringify({
+          event: "bff_logout_revocation_unreachable",
+          request_id: requestId,
+        }),
+      );
+    }
   }
 
   await clearSessionCookie(request);

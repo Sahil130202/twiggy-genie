@@ -40,11 +40,18 @@ _SAFE_TELEMETRY_KEYS: frozenset[str] = frozenset(
 
 _LOG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
+    re.compile(r"\bAQ\.[A-Za-z0-9\-_]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}\b"),
     re.compile(r"\bsk-(?:proj-|ant-)?[0-9A-Za-z\-_]{12,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\beyJ[0-9A-Za-z\-_]+\.[0-9A-Za-z\-_]+\.[0-9A-Za-z\-_]+\b"),
     re.compile(r"(?i)(postgresql(?:\+asyncpg)?://[^:\s/@]+:)([^@\s]+)(@)"),
     re.compile(r"(?i)(rediss?://[^:\s/@]*:)([^@\s]+)(@)"),
+    re.compile(r"(?i)([?&](?:api_?key|key|access_token|token|secret)=)([^&\s\"']+)()"),
+    re.compile(
+        r"(?i)((?:x-goog-api-key|x-api-key|api_?key)\s*[:=]\s*[\"']?)([A-Za-z0-9\-._~+/=]{12,})([\"']?)"
+    ),
 )
 
 
