@@ -540,4 +540,30 @@ Following approval of Wave 2 Batch A & B (`fa61a9e`, `fad096b`, `c693bb0`), the 
 - **Alembic & Docker Compose**: `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` (`PASS`), `docker compose -f docker-compose.prod.yml config -q` (`PASS`).
 - **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), and baseline/release evaluation reports (`eval/results/*`) untouched.
 
-**Status**: Mandatory milestones **M1–M6**, **Wave 1 (all 4 P0 blockers)**, **Wave 2 (Batch A & B)**, and **Wave 2C (F-09, F-19, F-24, F-12)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 2C review before proceeding to Wave 3.
+---
+
+## 13. Production-Hardening Wave 3A (F-11, F-10, F-15 & F-23)
+
+Following approval of Wave 2C (`acde715`, `38e1a82`) and the read-only Wave 3 audit, **Wave 3A** was implemented (`65f74b9`) using the existing schema (zero new Alembic migrations; `0004_add_revoked_tokens` remains `head`) and verified against PostgreSQL `16.16` and Redis `7`:
+
+- **F-11 — Consent-Based Allergy Persistence & Cross-Surface Enforcement (`conversation_context.py`, `constraint_tracker.py`, `confirmation_gate.py`, `orchestrator.py`, `catalog_service.py`, `cart_service.py`, `order_service.py`, `mcp_server/server.py`, `api/conversations.py`, `GenieWorkspace.tsx`)**:
+  - Newly disclosed unsupported allergens (e.g. `fish`, `sesame`) are enforced fail-closed (`ALLERGEN_UNVERIFIABLE`) immediately across Genie, MCP (`X-Twiggy-Conversation-Id`), and REST (`catalog`, `cart`, `preview_order`, `place_order`, and `compute_cart_snapshot_hash`) with strict conversation ownership validation (`404`), while NEVER auto-mutating `users.unsupported_allergens`.
+  - Explicit two-step consent (`allergen_consent` isolated from order confirmation state in `confirmation_gate_state`, plus `POST /api/conversations/{id}/allergen-consent` and UI consent card) requires unambiguous subsequent confirmation bound to the exact pending allergen(s) and conversation, delegates permanent saves to `profile_service.update_user_profile` (invalidating `PENDING` `order_confirmations`), keeps declined restrictions active in that conversation only, and restricts new conversations to permanently saved profile allergies.
+  - Mid-preview unsupported allergy disclosures immediately invalidate pending `order_confirmations` and block placement.
+- **F-10 — Cart/Profile Drift Recovery (`cart_service.py`, `api/cart.py`, `CartPanel.tsx`, `GenieWorkspace.tsx`, `profile/page.tsx`, BFF cart routes)**:
+  - Same-restaurant `add_cart_item` (`replace_cart=false`) rejects adding onto a cart containing profile-drifted or unavailable items with `409 CART_CONTAINS_INCOMPATIBLE_ITEMS`, preserving incompatible items until intentional removal.
+  - Added transactional `POST /api/cart/remove-incompatible`, BFF routes (`DELETE /api/cart`, `PATCH/DELETE /api/cart/items/[dishId]`, `POST /api/cart/remove-incompatible`), per-item Remove / Remove Incompatible / Clear Cart buttons in `CartPanel.tsx`, and a post-save cart-drift warning banner on `/profile`.
+- **F-15 — Backend-Authoritative Confirmation & Placed-Order Hydration (`api/conversations.py`, `schemas/chat.py`, `frontend/src/lib/conversationHydration.ts`, `GenieWorkspace.tsx`)**:
+  - Exposed live `active_confirmation` (computed using PostgreSQL DB time / clock, preserving partial high-value & budget-override ack flags, never exposing `cart_snapshot_hash`) and `pending_allergen_consent` on conversation & message endpoints.
+  - Extracted pure `hydrateTurnsFromMessages` restoring active `PENDING` `ConfirmationCard`s, rendering expired/consumed/invalidated or unmatched previews as stale, and restoring placed-order receipts synced with live order status.
+- **F-23 — BFF Hardening, Trusted-Proxy CIDR & Error Boundaries (`core/rate_limit.py`, `mcp_server/middleware.py`, `bffSecurity.ts`, `bff.ts`, all dynamic/list BFF routes, `error.tsx`, `global-error.tsx`)**:
+  - Added `isValidUuid` validation across all dynamic UUID BFF routes (`422`), bounded pagination forwarding on list routes, CIDR-aware `TRUSTED_PROXY_IPS` (`ipaddress.ip_network`) in backend, trusted-proxy-only `X-Forwarded-For` + `X-Request-Id` propagation in BFF, structured non-JSON/`204` upstream handling, React `error.tsx`/`global-error.tsx` boundaries, and workspace retry controls.
+
+### Wave 3A Verification Results (PostgreSQL `16.16` & Redis `7`)
+- **Backend pytest suite**: **`311 passed`** (`0 failed`, `0 warnings`, `84.64s`), including `5/5` comprehensive Wave 3A integration/concurrency tests (`test_wave3a_safety_and_ux.py`) while preserving O(1) SQL counts on `GET /api/cart` (`<= 3`) and `GET /api/restaurants` (`<= 4`).
+- **Standalone guardrail suite (`eval.guardrail_suite`)**: **`15/15 passed`** (`0 failed`).
+- **Frontend tests, typecheck, build & audit**: **`30/30 passed`** (`7` new F-15/F-23 tests), `tsc --noEmit` (`0` errors), `next build` (`PASS`, `19/19` static + dynamic routes), `npm audit` (`found 0 vulnerabilities`).
+- **Alembic & Compose**: `0004_add_revoked_tokens (head)`, `alembic check` (`No new upgrade operations detected.`), `docker compose config -q` & `docker-compose.prod.yml config -q` (`PASS`).
+- **Unchanged artifacts**: Original dataset (`data/twiggy_genie_v1/*`, SHA-256 verified), original M6 graders (`eval/graders.py`), historical `eval/results/*`, and `backend/alembic/` untouched.
+
+**Status**: Mandatory milestones **M1–M6**, **Wave 1**, **Wave 2 (A/B/C)**, and **Wave 3A (F-11, F-10, F-15, F-23)** are implemented and verified against PostgreSQL `16.16` and Redis `7`. Ready for Wave 3A review before beginning Wave 3B.
